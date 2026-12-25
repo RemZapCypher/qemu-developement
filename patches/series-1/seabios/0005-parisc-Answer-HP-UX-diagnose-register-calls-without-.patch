@@ -1,0 +1,36 @@
+From e4d1f5b3fb89c799da45709be2ee138247d4dd94 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:01:12 +0530
+Subject: [PATCH seabios-hppa 5/5] parisc: Answer HP-UX diagnose register calls
+ without a warning
+
+HP-UX 11.11 calls PDC_RDR and PDC proc 127 while it saves processor
+logs at boot.  The emulated CPU has no remote diagnose registers, so
+PDC_BAD_PROC is the right answer, and HP-UX copes with it; reply so
+without printing "Unimplemented PDC proc" warnings on every boot.
+---
+ src/parisc/parisc.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/parisc/parisc.c b/src/parisc/parisc.c
+index d8c4471d..b2653ee3 100644
+--- a/src/parisc/parisc.c
++++ b/src/parisc/parisc.c
+@@ -3437,6 +3437,14 @@ int __VISIBLE parisc_pdc_entry(unsigned long *arg, unsigned long narrow_mode)
+                 return PDC_BAD_PROC;
+             break;
+ 
++        case PDC_RDR:   /* HP-UX 11.11 asks for it. */
++            return PDC_BAD_PROC;
++
++        case 127:
++            if (ARG1 == 0)  /* HP-UX 11.11 asks for it. */
++                return PDC_BAD_PROC;
++            break;
++
+         case PDC_IO:
+             return pdc_io(arg);
+ 
+-- 
+2.56.1
+

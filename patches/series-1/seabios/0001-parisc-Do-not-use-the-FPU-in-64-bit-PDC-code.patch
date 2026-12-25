@@ -1,0 +1,102 @@
+From b347a39854490ef22b13d3680df0d7d0a96571ce Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Tue, 10 Nov 2026 22:08:12 +0530
+Subject: [PATCH seabios-hppa 1/5] parisc: Do not use the FPU in 64-bit PDC
+ code
+
+The 64-bit firmware links libgcc's __muldi3, __udivdi3 and __umoddi3,
+which use the FPU (fldw/xmpyu).  An OS may call PDC with the FPU disabled
+in CCR; OpenBSD does, and its first PDC call that reaches a 64-bit
+multiplication in parisc_pdc_entry() raises an assist emulation trap into
+the OS, which ends in a loop of HPMCs on the C3700 before the kernel has a
+console.
+
+Provide integer-only versions of these helpers, and of __divdi3 and
+__moddi3, for the 64-bit build, so that PDC never touches the FPU.  With
+this, OpenBSD 8.0/hppa boots to its installer on the emulated C3700.
+---
+ src/parisc/arith64.c | 71 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/src/parisc/arith64.c b/src/parisc/arith64.c
+index 38025d25..776434cb 100644
+--- a/src/parisc/arith64.c
++++ b/src/parisc/arith64.c
+@@ -270,4 +270,73 @@ arith64_u64 __VISIBLE __umoddi3(arith64_u64 a, arith64_u64 b)
+     __divmoddi4(a, b, &r);
+     return r;
+ }
+-#endif /* !defined(__LP64__) */
++
++#else /* defined(__LP64__) */
++
++/* libgcc's versions use the FPU, which callers of PDC may have disabled */
++# define __VISIBLE __attribute__((externally_visible))
++
++static unsigned long arith64_udivmod(unsigned long a, unsigned long b,
++                                     unsigned long *rem)
++{
++    unsigned long q = 0, r = 0;
++    int i;
++
++    if (b == 0) {
++        volatile char x = 0;
++        x = 1 / x;
++    }
++    for (i = 63; i >= 0; i--) {
++        r = (r << 1) | ((a >> i) & 1);
++        if (r >= b) {
++            r -= b;
++            q |= 1UL << i;
++        }
++    }
++    if (rem)
++        *rem = r;
++    return q;
++}
++
++unsigned long __VISIBLE __muldi3(unsigned long a, unsigned long b)
++{
++    unsigned long r = 0;
++
++    while (b) {
++        if (b & 1)
++            r += a;
++        a <<= 1;
++        b >>= 1;
++    }
++    return r;
++}
++
++unsigned long __VISIBLE __udivdi3(unsigned long a, unsigned long b)
++{
++    return arith64_udivmod(a, b, (void *)0);
++}
++
++unsigned long __VISIBLE __umoddi3(unsigned long a, unsigned long b)
++{
++    unsigned long r;
++
++    arith64_udivmod(a, b, &r);
++    return r;
++}
++
++long __VISIBLE __divdi3(long a, long b)
++{
++    unsigned long q = arith64_udivmod(a < 0 ? -(unsigned long)a : a,
++                                      b < 0 ? -(unsigned long)b : b, (void *)0);
++    return (a < 0) != (b < 0) ? -(long)q : (long)q;
++}
++
++long __VISIBLE __moddi3(long a, long b)
++{
++    unsigned long r;
++
++    arith64_udivmod(a < 0 ? -(unsigned long)a : a,
++                    b < 0 ? -(unsigned long)b : b, &r);
++    return a < 0 ? -(long)r : (long)r;
++}
++#endif /* defined(__LP64__) */
+-- 
+2.56.1
+

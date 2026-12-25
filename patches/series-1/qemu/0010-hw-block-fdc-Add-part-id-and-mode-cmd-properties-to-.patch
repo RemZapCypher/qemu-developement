@@ -1,0 +1,118 @@
+From f431c14b2f60ae1bfd97cb19faa78b8035875da1 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Tue, 10 Nov 2026 05:39:05 +0530
+Subject: [PATCH 10/18] hw/block/fdc: Add part-id and mode-cmd properties to
+ isa-fdc
+
+The FDC of National Semiconductor super I/O chips reports its own value
+for the PART ID command and accepts the MODE command (01h, four
+parameters, no result phase).  Add "part-id" (default 41h, as today)
+and "mode-cmd" (default off, opcode 01h stays invalid) so a board can
+select that behaviour.  MODE's settings have no effect in the model.
+---
+ hw/block/fdc-internal.h |  3 +++
+ hw/block/fdc-isa.c      |  2 ++
+ hw/block/fdc.c          | 19 +++++++++++++++----
+ 3 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/hw/block/fdc-internal.h b/hw/block/fdc-internal.h
+index e219623dc7..eb8b9540e5 100644
+--- a/hw/block/fdc-internal.h
++++ b/hw/block/fdc-internal.h
+@@ -134,6 +134,9 @@ struct FDCtrl {
+     } qdev_for_drives[MAX_FD];
+     int reset_sensei;
+     FloppyDriveType fallback; /* type=auto failure fallback */
++    /* PART ID result, 0 = 41h; NSC MODE command accepted */
++    uint8_t part_id;
++    bool mode_cmd;
+     /* Timers state */
+     uint8_t timer0;
+     uint8_t timer1;
+diff --git a/hw/block/fdc-isa.c b/hw/block/fdc-isa.c
+index a10f34a20f..5f271fa0fb 100644
+--- a/hw/block/fdc-isa.c
++++ b/hw/block/fdc-isa.c
+@@ -287,6 +287,8 @@ static const Property isa_fdc_properties[] = {
+     DEFINE_PROP_UINT32("iobase", FDCtrlISABus, iobase, 0x3f0),
+     DEFINE_PROP_UINT32("irq", FDCtrlISABus, irq, 6),
+     DEFINE_PROP_UINT32("dma", FDCtrlISABus, dma, 2),
++    DEFINE_PROP_UINT8("part-id", FDCtrlISABus, state.part_id, 0x41),
++    DEFINE_PROP_BOOL("mode-cmd", FDCtrlISABus, state.mode_cmd, false),
+     DEFINE_PROP_SIGNED("fdtypeA", FDCtrlISABus, state.qdev_for_drives[0].type,
+                         FLOPPY_DRIVE_TYPE_AUTO, qdev_prop_fdc_drive_type,
+                         FloppyDriveType),
+diff --git a/hw/block/fdc.c b/hw/block/fdc.c
+index 41776af6a0..8f73785f62 100644
+--- a/hw/block/fdc.c
++++ b/hw/block/fdc.c
+@@ -681,6 +681,7 @@ enum {
+     FD_CMD_VERIFY = 0x16,
+     FD_CMD_POWERDOWN_MODE = 0x17,
+     FD_CMD_PART_ID = 0x18,
++    FD_CMD_NSC_MODE = 0x01,
+     FD_CMD_SCAN_LOW_OR_EQUAL = 0x19,
+     FD_CMD_SCAN_HIGH_OR_EQUAL = 0x1d,
+     FD_CMD_SAVE = 0x2e,
+@@ -1932,10 +1933,16 @@ static void fdctrl_handle_version(FDCtrl *fdctrl, int direction)
+ 
+ static void fdctrl_handle_partid(FDCtrl *fdctrl, int direction)
+ {
+-    fdctrl->fifo[0] = 0x41; /* Stepping 1 */
++    fdctrl->fifo[0] = fdctrl->part_id ?: 0x41; /* Stepping 1 */
+     fdctrl_to_result_phase(fdctrl, 1);
+ }
+ 
++/* National Semiconductor MODE: parameters not modelled, no result phase */
++static void fdctrl_handle_mode(FDCtrl *fdctrl, int direction)
++{
++    fdctrl_to_command_phase(fdctrl);
++}
++
+ static void fdctrl_handle_restore(FDCtrl *fdctrl, int direction)
+ {
+     FDrive *cur_drv = get_cur_drv(fdctrl);
+@@ -2246,17 +2253,21 @@ static const FDCtrlCommand handlers[] = {
+     { FD_CMD_DUMPREG, 0xff, "DUMPREG", 0, fdctrl_handle_dumpreg },
+     { FD_CMD_VERSION, 0xff, "VERSION", 0, fdctrl_handle_version },
+     { FD_CMD_PART_ID, 0xff, "PART ID", 0, fdctrl_handle_partid },
++    { FD_CMD_NSC_MODE, 0xff, "MODE", 4, fdctrl_handle_mode },
+     { FD_CMD_WRITE, 0x1f, "WRITE (BeOS)", 8, fdctrl_start_transfer, FD_DIR_WRITE }, /* not in specification ; BeOS 4.5 bug */
+     { 0, 0, "unknown", 0, fdctrl_unimplemented }, /* default handler */
+ };
+ /* Associate command to an index in the 'handlers' array */
+ static uint8_t command_to_handler[256];
+ 
+-static const FDCtrlCommand *get_command(uint8_t cmd)
++static const FDCtrlCommand *get_command(FDCtrl *fdctrl, uint8_t cmd)
+ {
+     int idx;
+ 
+     idx = command_to_handler[cmd];
++    if (handlers[idx].handler == fdctrl_handle_mode && !fdctrl->mode_cmd) {
++        idx = ARRAY_SIZE(handlers) - 1;
++    }
+     FLOPPY_DPRINTF("%s command\n", handlers[idx].name);
+     return &handlers[idx];
+ }
+@@ -2326,7 +2337,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
+         if (pos == 0) {
+             /* The first byte specifies the command. Now we start reading
+              * as many parameters as this command requires. */
+-            cmd = get_command(value);
++            cmd = get_command(fdctrl, value);
+             fdctrl->data_len = cmd->parameters + 1;
+             if (cmd->parameters) {
+                 fdctrl->msr |= FD_MSR_RQM;
+@@ -2343,7 +2354,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
+                 break;
+             }
+ 
+-            cmd = get_command(fdctrl->fifo[0]);
++            cmd = get_command(fdctrl, fdctrl->fifo[0]);
+             FLOPPY_DPRINTF("Calling handler for '%s'\n", cmd->name);
+             cmd->handler(fdctrl, cmd->direction);
+         }
+-- 
+2.56.1
+

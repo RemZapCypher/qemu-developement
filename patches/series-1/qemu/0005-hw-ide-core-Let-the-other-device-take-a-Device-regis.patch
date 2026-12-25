@@ -1,0 +1,43 @@
+From 1632d302c9d1acd35249e9d970b0a63f580fae73 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 22:21:24 +0530
+Subject: [PATCH 05/18] hw/ide/core: Let the other device take a Device
+ register write
+
+ide_ioport_write() drops command block writes while the selected
+device is busy (BSY or DRQ set).  Both devices on the bus see every
+register write, though, and the device that is not selected is not
+busy: a Device register write that selects it takes effect.
+
+HP-UX 11.11's side driver sends IDENTIFY DEVICE to the master and,
+finding an ATA disk it does not drive, leaves it with DRQ set; it then
+selects the slave, which QEMU ignored, so an ATAPI CD-ROM on the slave
+was never found.  Accept a Device register write that selects the other
+device even while the current one is busy.
+---
+ hw/ide/core.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 06e6bb6067..9bfd85f535 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1299,8 +1299,13 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
+ 
+     trace_ide_ioport_write(addr, ATA_IOPORT_WR_lookup[reg_num], val, bus, s);
+ 
+-    /* ignore writes to command block while busy with previous command */
+-    if (reg_num != 7 && (s->status & (BUSY_STAT|DRQ_STAT))) {
++    /*
++     * Ignore writes to command block while busy with previous command,
++     * except a Device register write selecting the other, idle device.
++     */
++    if (reg_num != 7 && (s->status & (BUSY_STAT | DRQ_STAT)) &&
++        !(reg_num == ATA_IOPORT_WR_DEVICE_HEAD &&
++          !!(val & ATA_DEV_SELECT) != bus->unit)) {
+         return;
+     }
+ 
+-- 
+2.56.1
+

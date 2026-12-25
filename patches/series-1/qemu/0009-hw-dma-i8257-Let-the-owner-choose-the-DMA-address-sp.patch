@@ -1,0 +1,114 @@
+From c501f9fc71921dbdb4b26f3f73f6185ff07b3297 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:17:29 +0530
+Subject: [PATCH 09/18] hw/dma/i8257: Let the owner choose the DMA address
+ space
+
+The 8237 pair inside a PCI chip such as the PC87560 masters its DMA
+cycles on PCI, so its transfers have to go through the PCI function's
+bus-master address space, and thus through the host bridge's IOMMU.
+i8257 always accessed system memory directly.
+
+Add i8257_set_address_space() for such owners.  Without it, HP-UX 11.11,
+which enables the Astro IOMMU on the C3700 and programs I/O virtual
+addresses into the 8237, has a floppy read at boot overwrite its kernel
+text.
+---
+ hw/dma/i8257.c         | 24 +++++++++++++++++++-----
+ include/hw/dma/i8257.h |  5 +++++
+ 2 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/hw/dma/i8257.c b/hw/dma/i8257.c
+index c96faf450c..3361f6c429 100644
+--- a/hw/dma/i8257.c
++++ b/hw/dma/i8257.c
+@@ -28,7 +28,7 @@
+ #include "migration/vmstate.h"
+ #include "hw/dma/i8257.h"
+ #include "exec/cpu-common.h"
+-#include "system/physmem.h"
++#include "system/address-spaces.h"
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+@@ -406,6 +406,16 @@ static bool i8257_is_verify_transfer(I8257Regs *r)
+     return (r->mode & 0x0c) == 0;
+ }
+ 
++static AddressSpace *i8257_as(I8257State *d)
++{
++    return d->as ?: &address_space_memory;
++}
++
++void i8257_set_address_space(I8257State *d, AddressSpace *as)
++{
++    d->as = as;
++}
++
+ static int i8257_dma_read_memory(IsaDma *obj, int nchan, void *buf, int pos,
+                                  int len)
+ {
+@@ -434,7 +444,8 @@ static int i8257_dma_read_memory(IsaDma *obj, int nchan, void *buf, int pos,
+         int i;
+         uint8_t *p = buf;
+ 
+-        physical_memory_read(addr - pos - len, buf, len);
++        address_space_read(i8257_as(d), addr - pos - len,
++                           MEMTXATTRS_UNSPECIFIED, buf, len);
+         /* What about 16bit transfers? */
+         for (i = 0; i < len >> 1; i++) {
+             uint8_t b = p[len - i - 1];
+@@ -442,7 +453,8 @@ static int i8257_dma_read_memory(IsaDma *obj, int nchan, void *buf, int pos,
+         }
+     }
+     else
+-        physical_memory_read(addr + pos, buf, len);
++        address_space_read(i8257_as(d), addr + pos, MEMTXATTRS_UNSPECIFIED,
++                           buf, len);
+ 
+     return len;
+ }
+@@ -462,7 +474,8 @@ static int i8257_dma_write_memory(IsaDma *obj, int nchan, void *buf, int pos,
+         int i;
+         uint8_t *p = buf;
+ 
+-        physical_memory_write(addr - pos - len, buf, len);
++        address_space_write(i8257_as(s), addr - pos - len,
++                            MEMTXATTRS_UNSPECIFIED, buf, len);
+         /* What about 16bit transfers? */
+         for (i = 0; i < len; i++) {
+             uint8_t b = p[len - i - 1];
+@@ -470,7 +483,8 @@ static int i8257_dma_write_memory(IsaDma *obj, int nchan, void *buf, int pos,
+         }
+     }
+     else
+-        physical_memory_write(addr + pos, buf, len);
++        address_space_write(i8257_as(s), addr + pos, MEMTXATTRS_UNSPECIFIED,
++                            buf, len);
+ 
+     return len;
+ }
+diff --git a/include/hw/dma/i8257.h b/include/hw/dma/i8257.h
+index ab93226d7e..2caed10bc7 100644
+--- a/include/hw/dma/i8257.h
++++ b/include/hw/dma/i8257.h
+@@ -31,6 +31,8 @@ struct I8257State {
+     int32_t dshift;
+     /* Writing a low page or base address clears the high page (PC87560) */
+     bool pageh_autoclear;
++    /* Where transfers go; NULL means system memory */
++    AddressSpace *as;
+ 
+     uint8_t status;
+     uint8_t command;
+@@ -49,4 +51,7 @@ struct I8257State {
+ 
+ void i8257_dma_init(Object *parent, ISABus *bus, bool high_page_enable);
+ 
++/* Send transfers to @as, e.g. the bus-master space of a PCI function */
++void i8257_set_address_space(I8257State *d, AddressSpace *as);
++
+ #endif
+-- 
+2.56.1
+

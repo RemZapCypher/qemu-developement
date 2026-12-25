@@ -1,0 +1,132 @@
+From 35f92452f08db9a759af6cc4d9cc61563c669252 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:20:52 +0530
+Subject: [PATCH 11/18] hw/block/fdc: Add a strict-eot property for 82077-style
+ end of track
+
+When a read or write reaches the last sector of the track before the
+EOT sector given in the command, QEMU moves on to the next track (or
+side) and terminates normally.  The 82077 family, including the FDC in
+the PC87560 (datasheet p.120), instead looks for the next sector on the
+same side, does not find it and terminates abnormally with ST1 Missing
+Data, reporting the sector number it was looking for.  A Terminal Count
+that arrives first still terminates normally.
+
+HP-UX 11.11 sizes the track this way (READ DATA with EOT = 0xff): with
+QEMU's behaviour it computes 0 sectors per track and every floppy read
+fails.  Keep the existing behaviour by default, which fdc-test's
+read_no_dma_19 relies on.
+---
+ hw/block/fdc-internal.h |  2 ++
+ hw/block/fdc-isa.c      |  1 +
+ hw/block/fdc.c          | 36 ++++++++++++++++++++++++++++++++----
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/hw/block/fdc-internal.h b/hw/block/fdc-internal.h
+index eb8b9540e5..035737f859 100644
+--- a/hw/block/fdc-internal.h
++++ b/hw/block/fdc-internal.h
+@@ -137,6 +137,8 @@ struct FDCtrl {
+     /* PART ID result, 0 = 41h; NSC MODE command accepted */
+     uint8_t part_id;
+     bool mode_cmd;
++    /* A track that ends before EOT fails with Missing Data (82077) */
++    bool strict_eot;
+     /* Timers state */
+     uint8_t timer0;
+     uint8_t timer1;
+diff --git a/hw/block/fdc-isa.c b/hw/block/fdc-isa.c
+index 5f271fa0fb..9f28d6cf56 100644
+--- a/hw/block/fdc-isa.c
++++ b/hw/block/fdc-isa.c
+@@ -289,6 +289,7 @@ static const Property isa_fdc_properties[] = {
+     DEFINE_PROP_UINT32("dma", FDCtrlISABus, dma, 2),
+     DEFINE_PROP_UINT8("part-id", FDCtrlISABus, state.part_id, 0x41),
+     DEFINE_PROP_BOOL("mode-cmd", FDCtrlISABus, state.mode_cmd, false),
++    DEFINE_PROP_BOOL("strict-eot", FDCtrlISABus, state.strict_eot, false),
+     DEFINE_PROP_SIGNED("fdtypeA", FDCtrlISABus, state.qdev_for_drives[0].type,
+                         FLOPPY_DRIVE_TYPE_AUTO, qdev_prop_fdc_drive_type,
+                         FloppyDriveType),
+diff --git a/hw/block/fdc.c b/hw/block/fdc.c
+index 8f73785f62..3d504abc45 100644
+--- a/hw/block/fdc.c
++++ b/hw/block/fdc.c
+@@ -715,6 +715,7 @@ enum {
+ enum {
+     FD_SR1_MA       = 0x01, /* Missing address mark */
+     FD_SR1_NW       = 0x02, /* Not writable */
++    FD_SR1_ND       = 0x04, /* No data (sector not found) */
+     FD_SR1_EC       = 0x80, /* End of cylinder */
+ };
+ 
+@@ -1437,6 +1438,12 @@ static int fdctrl_seek_to_next_sect(FDCtrl *fdctrl, FDrive *cur_drv)
+ 
+     int ret = 1;
+ 
++    if (fdctrl->strict_eot && new_sect >= cur_drv->last_sect &&
++        new_sect != fdctrl->eot) {
++        /* The track ends before EOT: the next sector is never found */
++        cur_drv->sect = new_sect + 1;
++        return -1;
++    }
+     if (new_sect >= cur_drv->last_sect ||
+         new_sect == fdctrl->eot) {
+         new_sect = 1;
+@@ -1742,8 +1749,16 @@ int fdctrl_transfer_handler(void *opaque, int nchan, int dma_pos, int dma_len)
+         rel_pos = fdctrl->data_pos % FD_SECTOR_LEN;
+         if (rel_pos == 0) {
+             /* Seek to next sector */
+-            if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv))
++            int r = fdctrl_seek_to_next_sect(fdctrl, cur_drv);
++
++            if (r < 0 && fdctrl->data_pos < dma_len) {
++                /* TC first is a normal termination */
++                status0 |= FD_SR0_ABNTERM;
++                status1 |= FD_SR1_ND;
++            }
++            if (r <= 0) {
+                 break;
++            }
+         }
+     }
+  end_transfer:
+@@ -1785,12 +1800,19 @@ static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
+     case FD_PHASE_EXECUTION:
+         assert(fdctrl->msr & FD_MSR_NONDMA);
+         if (pos == 0) {
+-            if (fdctrl->data_pos != 0)
+-                if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
++            if (fdctrl->data_pos != 0) {
++                int r = fdctrl_seek_to_next_sect(fdctrl, cur_drv);
++
++                if (r < 0) {
++                    fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND,
++                                         0x00);
++                }
++                if (r <= 0) {
+                     FLOPPY_DPRINTF("error seeking to next sector %d\n",
+                                    fd_sector(cur_drv));
+                     return 0;
+                 }
++            }
+             if (fd_read_sector(cur_drv, fdctrl->fifo) < 0) {
+                 FLOPPY_DPRINTF("error getting sector %d\n",
+                                fd_sector(cur_drv));
+@@ -2317,7 +2339,13 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
+                                fd_sector(cur_drv));
+                 break;
+             }
+-            if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
++            int r = fdctrl_seek_to_next_sect(fdctrl, cur_drv);
++
++            if (r < 0 && fdctrl->data_pos != fdctrl->data_len) {
++                fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_ND, 0x00);
++                break;
++            }
++            if (r == 0) {
+                 FLOPPY_DPRINTF("error seeking to next sector %d\n",
+                                fd_sector(cur_drv));
+                 break;
+-- 
+2.56.1
+

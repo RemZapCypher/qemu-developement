@@ -1,0 +1,61 @@
+From 4654ced010b91180f1187a36209447ef250a087c Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Tue, 10 Nov 2026 22:08:12 +0530
+Subject: [PATCH seabios-hppa 2/5] parisc: Give the C3700 SuperIO slot IOSAPIC
+ input 0
+
+On the C3700 the NS87560 SuperIO in PCI slot 14 is wired to Elroy
+IOSAPIC input 0: on real hardware OpenBSD reports its IDE, legacy I/O
+and USB functions on "line 0".  Functions 0 and 1 of the chip have no
+interrupt pin and their Interrupt Line register reads 0, so OSes which
+take the IOSAPIC input from that register (OpenBSD and NetBSD ssio(4))
+need the chip's interrupts on input 0.
+
+Route slot 14 to input 0 in the IRT, and let slot 0 take the input slot
+14 would otherwise get, so the default devices keep separate inputs.
+Write the same value into the Interrupt Line register: it used to be
+(bus + 1) * 4 + (slot & 3), which matched neither the IRT nor Elroy.
+QEMU's elroy_pci_map_irq() must use the same rule.
+---
+ src/fw/pciinit.c    | 9 +++++++--
+ src/parisc/parisc.c | 3 +++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
+index 6b3dced4..77efa4b1 100644
+--- a/src/fw/pciinit.c
++++ b/src/fw/pciinit.c
+@@ -555,9 +555,14 @@ static void dino_mem_addr_setup(struct pci_device *dev, void *arg)
+ 
+ static int astro_pci_slot_get_irq(struct pci_device *pci, int pin)
+ {
+-    int bus = pci_bdf_to_bus(pci->bdf);
+     int slot = pci_bdf_to_dev(pci->bdf);
+-    return (bus + 1) * 4 + (slot & 0x03);
++
++    if (is_a400_machine() && pin)
++        return (slot + pin - 1) & 7;
++    /* Must match iosapic_table_setup() */
++    if (slot == 14 || slot == 0)
++        return slot ? 0 : 14 & 7;
++    return slot & 7;
+ }
+ 
+ static void astro_mem_addr_setup(struct pci_device *dev, void *arg)
+diff --git a/src/parisc/parisc.c b/src/parisc/parisc.c
+index 8f86637a..0c2e59b5 100644
+--- a/src/parisc/parisc.c
++++ b/src/parisc/parisc.c
+@@ -2672,6 +2672,9 @@ static void iosapic_table_setup(void)
+         /* On the A400 INTB..INTD are rotated to the following inputs. */
+         if (is_a400_machine() && pci->irq)
+             iosapic_intin = (slot + pci->irq - 1) & (ELROY_IRQS - 1);
++        /* C3700: SuperIO slot 14 on input 0, slot 0 takes input 6 */
++        else if (slot == 14 || slot == 0)
++            iosapic_intin = slot ? 0 : 14 & (ELROY_IRQS - 1);
+         *p++ = (irq_devno << 24) | (bus_id << 16) | (0 << 8) | (iosapic_intin << 0);
+         *p++ = IOSAPIC_HPA >> 32;
+         *p++ = (u32) IOSAPIC_HPA;
+-- 
+2.56.1
+

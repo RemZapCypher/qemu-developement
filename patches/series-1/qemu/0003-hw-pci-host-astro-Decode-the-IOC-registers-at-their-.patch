@@ -1,0 +1,88 @@
+From a4be132b833dcfb045eb5e7292f3c0d4b35ea01f Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 18:11:13 +0530
+Subject: [PATCH 03/18] hw/pci-host/astro: Decode the IOC registers at their
+ ERS offsets
+
+The Astro ERS (rev 1.1, section 1.4) places the IIOC registers at
+0xFF_FED2_2000: FUNC_ID 0x22000, FUNC_CLASS 0x22008, Rope config
+0x22040, Rope0..7_Control 0x22200-0x22238, TLB_IBASE..TLB_PDIR_BASE
+0x22300-0x22320, FLUSH_CTRL 0x22400.  Linux addresses the IOC at
+0x20000, so the model already accepted writes at both offsets, but
+reads were only decoded at 0x20xxx.
+
+HP-UX 11.11 uses the ERS offsets: its reads of the rope controls and
+of TLB_PCOM returned 0 and were logged as HPMCs, and its writes to the
+rope controls were dropped.  Decode both offsets for reads and for the
+rope control writes, and let the TLB registers read back what was
+written.
+---
+ hw/pci-host/astro.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/hw/pci-host/astro.c b/hw/pci-host/astro.c
+index c688418ded..80fef850f1 100644
+--- a/hw/pci-host/astro.c
++++ b/hw/pci-host/astro.c
+@@ -794,20 +794,48 @@ static MemTxResult astro_chip_read_with_attrs(void *opaque, hwaddr addr,
+         index = (addr - 0x20200) / 8;
+         val = s->ioc_rope_control[index];
+         break;
++    case 0x22200 ... 0x22240 - 1: /* same, at the Astro ERS offset */
++        index = (addr - 0x22200) / 8;
++        val = s->ioc_rope_control[index];
++        break;
++    case 0x22000:        /* FUNC_ID */
++    case 0x22008:        /* FUNC_CLASS */
++        val = 0;
++        break;
+     case 0x20040:        /* IOC Rope config */
++    case 0x22040:
+         val = s->ioc_rope_config;
+         break;
+     case 0x20050:        /* IOC Rope debug */
++    case 0x22050:
+         val = 0;
+         break;
++    case 0x20300:
++    case 0x22300:
++        val = s->tlb_ibase;
++        break;
++    case 0x20308:
++    case 0x22308:
++        val = s->tlb_imask;
++        break;
++    case 0x20318:
++    case 0x22318:
++        val = s->tlb_tcnfg;
++        break;
++    case 0x20320:
++    case 0x22320:
++        val = s->tlb_pdir_base;
++        break;
+     case 0x20108:        /* IOC STATUS_CONTROL */
+         val = s->ioc_status_control;
+         break;
+     case 0x20310:        /* IOC_PCOM */
++    case 0x22310:
+         val = s->tlb_pcom;
+         /* TODO: flush iommu */
+         break;
+     case 0x20400:
++    case 0x22400:        /* FLUSH_CTRL */
+         val = s->ioc_flush_control;
+         break;
+     /* empty placeholders for non-existent elroys */
+@@ -877,6 +905,9 @@ static MemTxResult astro_chip_write_with_attrs(void *opaque, hwaddr addr,
+     case 0x20200 ... 0x20240 - 1: /* IOC Rope0_Control ... */
+         put_val_in_arrary(s->ioc_rope_control, 0x20200, addr, size, val);
+         break;
++    case 0x22200 ... 0x22240 - 1:
++        put_val_in_arrary(s->ioc_rope_control, 0x22200, addr, size, val);
++        break;
+     case 0x20040:        /* IOC Rope config */
+     case 0x22040:
+         put_val_in_int64(&s->ioc_rope_config, addr, size, val);
+-- 
+2.56.1
+

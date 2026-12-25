@@ -1,0 +1,138 @@
+From 11d2cb833080d1d8bf287b8a2d2cf69274e124f0 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 22:21:24 +0530
+Subject: [PATCH 06/18] hw/ide/core: Keep a pending interrupt while nIEN is set
+
+nIEN in the Device Control register only gates the INTRQ output; the
+device's interrupt stays pending, so clearing nIEN asserts INTRQ if an
+interrupt is pending, and setting it releases the line.  QEMU dropped an
+interrupt raised while nIEN was set.
+
+HP-UX 11.11's side driver issues ATAPI commands with nIEN set, reads
+the interrupt reason, then clears nIEN and waits for the interrupt of
+the data phase: ioscan hung forever on an IDE CD-ROM.
+
+Track the pending interrupt in IDEBus, clear it where the interrupt is
+acknowledged (Status read, new command, bus reset) and drive the output
+from pending && !nIEN on Device Control writes.  The state is migrated
+in a subsection only when an interrupt is pending.
+---
+ hw/ide/core.c            | 33 +++++++++++++++++++++++++++++++--
+ include/hw/ide/ide-bus.h |  1 +
+ 2 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 9bfd85f535..54b62699a8 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1291,6 +1291,12 @@ const char *ATA_IOPORT_WR_lookup[ATA_IOPORT_WR_NUM_REGISTERS] = {
+     [ATA_IOPORT_WR_COMMAND] = "Command"
+ };
+ 
++static void ide_bus_clear_irq(IDEBus *bus)
++{
++    bus->irq_pending = false;
++    qemu_irq_lower(bus->irq);
++}
++
+ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
+ {
+     IDEBus *bus = opaque;
+@@ -1360,7 +1366,7 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
+     default:
+     case ATA_IOPORT_WR_COMMAND:
+         ide_clear_hob(bus);
+-        qemu_irq_lower(bus->irq);
++        ide_bus_clear_irq(bus);
+         ide_bus_exec_cmd(bus, val);
+         break;
+     }
+@@ -2330,7 +2336,7 @@ uint32_t ide_ioport_read(void *opaque, uint32_t addr)
+         } else {
+             ret = s->status;
+         }
+-        qemu_irq_lower(bus->irq);
++        ide_bus_clear_irq(bus);
+         break;
+     }
+ 
+@@ -2406,6 +2412,8 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+     }
+ 
+     bus->cmd = val;
++    /* nIEN gates INTRQ: a pending interrupt shows once it is cleared */
++    qemu_set_irq(bus->irq, bus->irq_pending && !(val & IDE_CTRL_DISABLE_IRQ));
+ }
+ 
+ /*
+@@ -2582,6 +2590,7 @@ void ide_bus_reset(IDEBus *bus, IDEResetKind kind)
+ 
+     bus->unit = 0;
+     bus->cmd = 0;
++    bus->irq_pending = false;
+     ide_reset(&bus->ifs[0], kind);
+     ide_reset(&bus->ifs[1], kind);
+     ide_clear_hob(bus);
+@@ -2842,6 +2851,7 @@ void ide_bus_init_output_irq(IDEBus *bus, qemu_irq irq_out)
+ 
+ void ide_bus_set_irq(IDEBus *bus)
+ {
++    bus->irq_pending = true;
+     if (!(bus->cmd & IDE_CTRL_DISABLE_IRQ)) {
+         qemu_irq_raise(bus->irq);
+     }
+@@ -2973,6 +2983,13 @@ static bool ide_atapi_gesn_needed(void *opaque)
+     return s->events.new_media || s->events.eject_request;
+ }
+ 
++static bool ide_irq_pending_needed(void *opaque)
++{
++    IDEBus *bus = opaque;
++
++    return bus->irq_pending;
++}
++
+ static bool ide_error_needed(void *opaque)
+ {
+     IDEBus *bus = opaque;
+@@ -3116,6 +3133,17 @@ static const VMStateDescription vmstate_ide_error_status = {
+     }
+ };
+ 
++static const VMStateDescription vmstate_ide_irq_pending = {
++    .name = "ide_bus/irq_pending",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = ide_irq_pending_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(irq_pending, IDEBus),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ const VMStateDescription vmstate_ide_bus = {
+     .name = "ide_bus",
+     .version_id = 1,
+@@ -3127,6 +3155,7 @@ const VMStateDescription vmstate_ide_bus = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_ide_error_status,
++        &vmstate_ide_irq_pending,
+         NULL
+     }
+ };
+diff --git a/include/hw/ide/ide-bus.h b/include/hw/ide/ide-bus.h
+index 121b455fcd..a1df7825bd 100644
+--- a/include/hw/ide/ide-bus.h
++++ b/include/hw/ide/ide-bus.h
+@@ -18,6 +18,7 @@ struct IDEBus {
+     uint8_t unit;
+     uint8_t cmd;
+     qemu_irq irq; /* bus output */
++    bool irq_pending; /* INTRQ before the nIEN gate */
+ 
+     int error_status;
+     uint8_t retry_unit;
+-- 
+2.56.1
+

@@ -1,0 +1,61 @@
+From 17d62d6744a1735bef6d353f4949f9df2e32bd26 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Tue, 10 Nov 2026 05:39:00 +0530
+Subject: [PATCH 08/18] hw/dma/i8257: Add a pageh-autoclear property
+
+On the PC87560 a write to a channel's low page register or base address
+register clears its high page register.  Add a property, off by default,
+that enables this behaviour.
+---
+ hw/dma/i8257.c         | 7 +++++++
+ include/hw/dma/i8257.h | 2 ++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/hw/dma/i8257.c b/hw/dma/i8257.c
+index 5771549889..c96faf450c 100644
+--- a/hw/dma/i8257.c
++++ b/hw/dma/i8257.c
+@@ -80,6 +80,9 @@ static void i8257_write_page(void *opaque, uint32_t nport, uint32_t data)
+         return;
+     }
+     d->regs[ichan].page = data;
++    if (d->pageh_autoclear) {
++        d->regs[ichan].pageh = 0;
++    }
+ }
+ 
+ static void i8257_write_pageh(void *opaque, uint32_t nport, uint32_t data)
+@@ -178,6 +181,9 @@ static void i8257_write_chan(void *opaque, hwaddr nport, uint64_t data,
+     } else {
+         r->base[nreg] = (r->base[nreg] & 0xff00) | (data & 0xff);
+     }
++    if (nreg == ADDR && d->pageh_autoclear) {
++        r->pageh = 0;
++    }
+ }
+ 
+ static void i8257_write_cont(void *opaque, hwaddr nport, uint64_t data,
+@@ -605,6 +611,7 @@ static const Property i8257_properties[] = {
+     DEFINE_PROP_INT32("page-base", I8257State, page_base, 0x80),
+     DEFINE_PROP_INT32("pageh-base", I8257State, pageh_base, 0x480),
+     DEFINE_PROP_INT32("dshift", I8257State, dshift, 0),
++    DEFINE_PROP_BOOL("pageh-autoclear", I8257State, pageh_autoclear, false),
+ };
+ 
+ static void i8257_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/dma/i8257.h b/include/hw/dma/i8257.h
+index 33b6286d5a..ab93226d7e 100644
+--- a/include/hw/dma/i8257.h
++++ b/include/hw/dma/i8257.h
+@@ -29,6 +29,8 @@ struct I8257State {
+     int32_t page_base;
+     int32_t pageh_base;
+     int32_t dshift;
++    /* Writing a low page or base address clears the high page (PC87560) */
++    bool pageh_autoclear;
+ 
+     uint8_t status;
+     uint8_t command;
+-- 
+2.56.1
+

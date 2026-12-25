@@ -1,0 +1,121 @@
+From 66b948730f8c61aaa54379d50c58f6dcb2a855ba Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:55:48 +0530
+Subject: [PATCH 00/18] hw/hppa: Add the PC87560 SuperIO of the HP C3700
+
+This series adds a model of the National Semiconductor PC87560 PCI System
+I/O, the SuperIO chip of the HP C3700, selected with
+"-machine C3700,superio=ns87560".  The existing pc87560 model stays the
+default.
+
+With it, HP-UX 11.11 installs from its four CDs and runs, and Linux, the
+OpenBSD 8.0 and NetBSD 11.1 installers drive all functions of the chip.
+
+Patches 1-11 fix problems in shared code that these guests hit:
+- target/hppa: a goto_tb slot used twice for a nullified conditional
+  branch (asserts with --enable-debug-tcg, chains to the wrong insn
+  otherwise), and EIRR bits cleared outside the BQL, which lost timer
+  interrupts and stopped HP-UX's clock;
+- Astro/Elroy: the IOC registers at their ERS offsets, and an interrupt
+  re-delivered on EOI while its level-triggered input is still asserted;
+- IDE: a Device register write that selects the idle other device while
+  the current one is busy, and a pending interrupt kept while nIEN is
+  set;
+- OHCI: root hub ports that stay powered with NoPowerSwitching;
+- i8257: a high page auto-clear property and a settable DMA address
+  space, so that DMA of a PCI chip goes through the host bridge's IOMMU;
+- FDC: the PART ID and MODE commands of National Semiconductor parts,
+  and an 82077-style end of track.
+The new properties default to the current behaviour.
+
+Patches 12-15 add the chip: the legacy I/O function, the PC87415 IDE
+function, the OHCI function and the container that wires them.  Patch 16
+adds the machine option, patch 17 wires the chip's slot to IOSAPIC
+input 0 as on real hardware, together with the matching firmware, and
+patch 18 adds a qtest.
+
+The firmware in patch 17 is built from seabios-hppa b8ca983d plus five
+patches posted separately to seabios-hppa.
+
+Testing, on the C3700 with superio=ns87560:
+- HP-UX 11.11: install from four CDs, boot from disk, all chip drivers
+  claimed; floppy and IDE CD-ROM reads checked against the host, serial
+  port 2 in both directions, printing through ECP DMA, USB keyboard and
+  mouse including hotplug, and a 30 minute run with all functions busy;
+- Linux 7.4: all functions probe, IDE DMA reads and writes checked
+  against the host;
+- OpenBSD 8.0 and NetBSD 11.1 installers: all functions attach, IDE DMA
+  checked against the host;
+- the new qtest (28 cases), and the x86_64 ide-test, ahci-test, fdc-test
+  and OHCI qos tests.
+Each patch builds on its own and passes checkpatch.
+
+Not modelled: the parallel port's reverse direction and RLE, and the
+side effects of a few configuration registers, which are logged once as
+unimplemented.  The legacy I/O function is one patch; it can be split
+further if that helps review.
+
+Soumyajyotii Ssarkar (18):
+  target/hppa: Do not reuse goto_tb slot 0 for a nullified conditional
+    branch
+  target/hppa: Clear EIRR bits under the BQL
+  hw/pci-host/astro: Decode the IOC registers at their ERS offsets
+  hw/pci-host/astro: Re-deliver a level interrupt still asserted at EOI
+  hw/ide/core: Let the other device take a Device register write
+  hw/ide/core: Keep a pending interrupt while nIEN is set
+  hw/usb/hcd-ohci: Keep root hub ports powered with NoPowerSwitching
+  hw/dma/i8257: Add a pageh-autoclear property
+  hw/dma/i8257: Let the owner choose the DMA address space
+  hw/block/fdc: Add part-id and mode-cmd properties to isa-fdc
+  hw/block/fdc: Add a strict-eot property for 82077-style end of track
+  hw/isa/ns87560: Add the legacy I/O function of the PC87560
+  hw/ide/ns87415: Add the PC87415 IDE function of the PC87560
+  hw/usb: Add the OHCI function of the PC87560
+  hw/isa/ns87560: Add the PC87560 chip container
+  hw/hppa: Add a superio=ns87560 option to the C3700 machine
+  hw/pci-host/astro, pc-bios: Wire the C3700 SuperIO slot to IOSAPIC
+    input 0
+  tests/qtest: Add a test for the PC87560 SuperIO
+
+ MAINTAINERS                 |    5 +
+ hw/block/fdc-internal.h     |    5 +
+ hw/block/fdc-isa.c          |    3 +
+ hw/block/fdc.c              |   55 +-
+ hw/dma/i8257.c              |   31 +-
+ hw/hppa/Kconfig             |    1 +
+ hw/hppa/machine.c           |   50 +-
+ hw/ide/Kconfig              |    5 +
+ hw/ide/core.c               |   42 +-
+ hw/ide/meson.build          |    1 +
+ hw/ide/ns87415.c            |  448 ++++++++++
+ hw/ide/trace-events         |    6 +
+ hw/isa/Kconfig              |   13 +
+ hw/isa/meson.build          |    1 +
+ hw/isa/ns87560.c            | 1680 +++++++++++++++++++++++++++++++++++
+ hw/isa/trace-events         |   13 +
+ hw/pci-host/astro.c         |   78 +-
+ hw/usb/hcd-ohci-ns87560.c   |  320 +++++++
+ hw/usb/hcd-ohci.c           |   16 +-
+ hw/usb/meson.build          |    1 +
+ hw/usb/trace-events         |    4 +
+ include/hw/dma/i8257.h      |    7 +
+ include/hw/ide/ide-bus.h    |    1 +
+ include/hw/isa/ns87560.h    |  142 +++
+ pc-bios/hppa-firmware.img   |  Bin 634968 -> 647220 bytes
+ pc-bios/hppa-firmware64.img |  Bin 682880 -> 684224 bytes
+ target/hppa/int_helper.c    |    3 +-
+ target/hppa/translate.c     |    4 +-
+ tests/qtest/meson.build     |    3 +-
+ tests/qtest/ns87560-test.c  |  900 +++++++++++++++++++
+ 30 files changed, 3795 insertions(+), 43 deletions(-)
+ create mode 100644 hw/ide/ns87415.c
+ create mode 100644 hw/isa/ns87560.c
+ create mode 100644 hw/usb/hcd-ohci-ns87560.c
+ create mode 100644 include/hw/isa/ns87560.h
+ create mode 100644 tests/qtest/ns87560-test.c
+
+
+base-commit: 144393da8d4bd307a22525c7feea2bb29a0a7556
+-- 
+2.56.1
+

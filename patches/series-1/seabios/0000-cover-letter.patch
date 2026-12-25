@@ -1,0 +1,40 @@
+From e4d1f5b3fb89c799da45709be2ee138247d4dd94 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:07:12 +0530
+Subject: [PATCH seabios-hppa 0/5] parisc: C3700 fixes for HP-UX 11.11 and the BSDs
+
+Hello Folks!
+This patches make HP-UX 11.11, OpenBSD 8.0 and NetBSD 11.1 boot on the
+emulated HP C3700 together with QEMU's NS87560 SuperIO model
+(-machine C3700,superio=ns87560).
+
+1: PDC code no longer uses the FPU, which an OS may have disabled when it
+   calls PDC (OpenBSD does); this ended in an HPMC loop.
+2: the SuperIO slot gets IOSAPIC input 0, as on real C3700s, in both the
+   IRT and the Interrupt Line register.  QEMU's Elroy needs the matching
+   change, which is part of the QEMU series.
+3: the console path names the SuperIO UART, so HP-UX can open
+   /dev/console (its installer panicked with "init died").
+4: the Elroy IODC advertises block-mode boot I/O, so lvlnboot accepts the
+   default swap volume of an HP-UX install beyond 4 GB.
+5: HP-UX's diagnose register calls are answered without a warning.
+
+Tested on QEMU with the SuperIO series: HP-UX 11.11 installs from its four
+CDs and boots; OpenBSD 8.0 and NetBSD 11.1 installers boot; Linux 7.4
+boots. Each patch builds on its own.
+
+Soumyajyotii Ssarkar (5):
+  parisc: Do not use the FPU in 64-bit PDC code
+  parisc: Give the C3700 SuperIO slot IOSAPIC input 0
+  parisc: Point the SuperIO console path at serial port 1
+  parisc: Advertise block-mode boot I/O in the Elroy IODC
+  parisc: Answer HP-UX diagnose register calls without a warning
+
+ src/fw/pciinit.c     |  9 ++++--
+ src/parisc/arith64.c | 71 +++++++++++++++++++++++++++++++++++++++++++-
+ src/parisc/parisc.c  | 22 +++++++++++++-
+ 3 files changed, 98 insertions(+), 4 deletions(-)
+
+-- 
+2.56.1
+

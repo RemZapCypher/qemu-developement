@@ -1,0 +1,45 @@
+From 7e58234c343f9622cbe5ccc7f8560eeac7f645a5 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 15:22:33 +0530
+Subject: [PATCH 01/18] target/hppa: Do not reuse goto_tb slot 0 for a
+ nullified conditional branch
+
+do_cbranch() emits goto_tb(0) for the not-taken path and goto_tb(1)
+for the taken path.  When the branch itself may be nullified by the
+previous insn, the nullified path then ended with DISAS_IAQ_N_STALE,
+and hppa_tr_tb_stop() emitted goto_tb(0) a second time.
+
+With --enable-debug-tcg this trips the assertion in tcg_gen_goto_tb().
+Without it, chaining patches only one of the two slot-0 jumps, so the
+nullified path can be chained to the not-taken target (IAQ_Back + 4)
+instead of IAQ_Back, executing the wrong insn.  The HP-UX 11.11
+installer hits this in a byte-compare loop in a shared library
+("sub,<>" followed by "addib,n").
+
+Leave the nullified path through DISAS_IAQ_N_STALE_EXIT, which installs
+the queue without using a goto_tb slot.
+---
+ target/hppa/translate.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/target/hppa/translate.c b/target/hppa/translate.c
+index ab3505f9c9..7747399542 100644
+--- a/target/hppa/translate.c
++++ b/target/hppa/translate.c
+@@ -2011,11 +2011,11 @@ static bool do_cbranch(DisasContext *ctx, int64_t disp, bool is_n,
+         gen_goto_tb(ctx, 1, &ctx->iaq_b, &next);
+     }
+ 
+-    /* Not taken: the branch itself was nullified.  */
++    /* Not taken: the branch itself was nullified.  Both slots are used. */
+     if (ctx->null_lab) {
+         gen_set_label(ctx->null_lab);
+         ctx->null_lab = NULL;
+-        ctx->base.is_jmp = DISAS_IAQ_N_STALE;
++        ctx->base.is_jmp = DISAS_IAQ_N_STALE_EXIT;
+     } else {
+         ctx->base.is_jmp = DISAS_NORETURN;
+     }
+-- 
+2.56.1
+

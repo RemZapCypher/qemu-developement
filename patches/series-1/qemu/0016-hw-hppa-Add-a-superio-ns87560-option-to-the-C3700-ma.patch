@@ -1,0 +1,127 @@
+From 48f9af3d3a84de7b7dfd911ac91fbe03ffc3d123 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:24:50 +0530
+Subject: [PATCH 16/18] hw/hppa: Add a superio=ns87560 option to the C3700
+ machine
+
+Let "-machine C3700,superio=ns87560" create the PC87560 model at the
+chip's real PCI slot 14 instead of the existing pc87560 model at slot 2,
+which stays the default.  The first two serial ports and the first
+parallel port go to the chip's UARTs and parallel port, IDE drives to
+its IDE function and floppy drives to its floppy controller.
+
+The chip provides the USB controller, so the machine adds a pci-ohci
+only when there is no USB bus yet.
+---
+ hw/hppa/Kconfig   |  1 +
+ hw/hppa/machine.c | 50 +++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/hw/hppa/Kconfig b/hw/hppa/Kconfig
+index 9ede4d1140..35d9d85fdf 100644
+--- a/hw/hppa/Kconfig
++++ b/hw/hppa/Kconfig
+@@ -19,3 +19,4 @@ config HPPA_B160L
+     select LSI_SCSI_PCI
+     select PARALLEL
+     select ARTIST
++    select NS87560
+diff --git a/hw/hppa/machine.c b/hw/hppa/machine.c
+index 8a3f673daf..4a1e3b5340 100644
+--- a/hw/hppa/machine.c
++++ b/hw/hppa/machine.c
+@@ -29,6 +29,10 @@
+ #include "hw/pci/pci_device.h"
+ #include "hw/pci-host/astro.h"
+ #include "hw/pci-host/dino.h"
++#include "hw/isa/ns87560.h"
++#include "hw/ide/pci.h"
++#include "hw/block/fdc.h"
++#include "system/blockdev.h"
+ #include "hw/misc/lasi.h"
+ #include "hw/scsi/ncr53c710.h"
+ #include "hw/scsi/lasi_ncr710.h"
+@@ -46,6 +50,7 @@ struct HppaMachineState {
+ 
+     DeviceState *lasi_dev;
+     uint64_t memsplit_addr;
++    bool ns87560;               /* C3700: superio=ns87560 */
+ };
+ 
+ #define MIN_SEABIOS_HPPA_VERSION 26 /* require at least this fw version */
+@@ -450,7 +455,9 @@ static void machine_HP_common_init_tail(MachineState *machine, PCIBus *pci_bus,
+     /* create USB OHCI controller for USB keyboard & mouse on Astro machines */
+     if (!lasi_dev && machine->enable_graphics && defaults_enabled()) {
+         USBBus *usb_bus;
+-        if (create_diva) {
++        /* Unless the SuperIO chip provides one, add a USB controller */
++        if (create_diva ||
++            !object_resolve_type_unambiguous(TYPE_USB_BUS, NULL)) {
+             pci_create_simple(pci_bus, -1, "pci-ohci");
+         }
+         usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
+@@ -836,7 +843,24 @@ static void machine_HP_C3700_init(MachineState *machine)
+     assert(pci_bus);
+ 
+     /* The C3700 has a SuperIO chip, while the A400 hasn't. */
+-    if (is_C3700)  {
++    if (is_C3700 && HPPA_COMMON_MACHINE(machine)->ns87560) {
++        DeviceState *sio = qdev_new(TYPE_NS87560);
++        DriveInfo *fd[MAX_FD];
++        int i;
++
++        object_property_add_child(qdev_get_machine(), "ns87560", OBJECT(sio));
++        object_property_set_link(OBJECT(sio), "bus", OBJECT(pci_bus),
++                                 &error_abort);
++        qdev_prop_set_chr(sio, "chardev-sp1", serial_hd(0));
++        qdev_prop_set_chr(sio, "chardev-sp2", serial_hd(1));
++        qdev_prop_set_chr(sio, "chardev-pp", parallel_hds[0]);
++        qdev_realize_and_unref(sio, NULL, &error_fatal);
++        pci_ide_create_devs(NS87560(sio)->ide);
++        for (i = 0; i < MAX_FD; i++) {
++            fd[i] = drive_get(IF_FLOPPY, 0, i);
++        }
++        isa_fdc_init_drives(NS87560(sio)->lio->fdc, fd);
++    } else if (is_C3700)  {
+         PCIDevice *ide_pdev = pci_create_simple(pci_bus, PCI_DEVFN(2, 0),
+                                                 "pc87560-ide");
+         PCIDevice *usb_pdev = pci_create_simple(pci_bus, PCI_DEVFN(2, 2),
+@@ -881,6 +905,22 @@ static void machine_HP_A400_init(MachineState *machine)
+     machine_HP_C3700_init(machine);
+ }
+ 
++static char *c3700_get_superio(Object *obj, Error **errp)
++{
++    return g_strdup(HPPA_COMMON_MACHINE(obj)->ns87560 ? "ns87560" : "pc87560");
++}
++
++static void c3700_set_superio(Object *obj, const char *value, Error **errp)
++{
++    if (!strcmp(value, "ns87560")) {
++        HPPA_COMMON_MACHINE(obj)->ns87560 = true;
++    } else if (!strcmp(value, "pc87560")) {
++        HPPA_COMMON_MACHINE(obj)->ns87560 = false;
++    } else {
++        error_setg(errp, "superio must be 'pc87560' or 'ns87560'");
++    }
++}
++
+ static void hppa_machine_reset(MachineState *ms, ResetType type)
+ {
+     unsigned int smp_cpus = ms->smp.cpus;
+@@ -1006,6 +1046,12 @@ static void HP_C3700_machine_init_class_init(ObjectClass *oc, const void *data)
+     mc->init = machine_HP_C3700_init;
+     mc->max_cpus = HPPA_MAX_CPUS;
+     mc->default_ram_size = 1024 * MiB;
++
++    object_class_property_add_str(oc, "superio", c3700_get_superio,
++                                  c3700_set_superio);
++    object_class_property_set_description(oc, "superio",
++        "SuperIO chip model: 'pc87560' (default, PCI slot 2) or 'ns87560' "
++        "(PCI slot 14)");
+ }
+ 
+ static void HP_A400_machine_init_class_init(ObjectClass *oc, const void *data)
+-- 
+2.56.1
+

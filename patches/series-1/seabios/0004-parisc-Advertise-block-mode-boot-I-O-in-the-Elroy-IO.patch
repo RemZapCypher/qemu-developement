@@ -1,0 +1,41 @@
+From acca27a385d7be542faa1a3b242c778806a99c02 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 23:31:03 +0530
+Subject: [PATCH seabios-hppa 4/5] parisc: Advertise block-mode boot I/O in the
+ Elroy IODC
+
+HP-UX decides whether boot, swap and dump areas may lie beyond 4 GB from
+bit 0 of the IODC features byte of the LBA (Elroy) above the boot disk:
+with it clear, it assumes byte-addressed IODC boot I/O, limited to 4 GB,
+and lvlnboot refuses the default 4 GB swap volume of an HP-UX 11.11
+install ("Swap logical volume size beyond the IODC max address").
+
+The machine headers are generated from what Linux sees and do not
+record the features byte.  SeaBIOS does implement ENTRY_IO_BBLOCK_IN/OUT
+for boot devices behind Elroy, so set the bit for Elroy modules.
+---
+ src/parisc/parisc.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/parisc/parisc.c b/src/parisc/parisc.c
+index c7d87361..d8c4471d 100644
+--- a/src/parisc/parisc.c
++++ b/src/parisc/parisc.c
+@@ -903,8 +903,13 @@ static int keep_add_generic_devices(void)
+         case HPHW_FIO:          /* Serial & UART devices */
+         case HPHW_BA:           /* Core Bus adapter (LASI) */
+         case HPHW_IOA:          /* Runway port */
+-        case HPHW_BRIDGE:       /* Elroy/Dino PCI bridge */
+             /* nothing */
++            break;
++        case HPHW_BRIDGE:       /* Elroy/Dino PCI bridge */
++            /* Elroy: boot I/O supports ENTRY_IO_BBLOCK_IN/OUT */
++            if (dev->iodc->hversion_model == 0x78)
++                dev->iodc->features |= 0x01;
++            break;
+ 	}
+ 	dev++;
+     }
+-- 
+2.56.1
+

@@ -1,0 +1,95 @@
+From 788075bfdc90f19c203e6b818fb666fa80f99e50 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Tue, 10 Nov 2026 22:08:31 +0530
+Subject: [PATCH 04/18] hw/pci-host/astro: Re-deliver a level interrupt still
+ asserted at EOI
+
+Elroy's IOSAPIC inputs are level-triggered: when the OS writes the EOI
+register while the input is still asserted, the interrupt must be sent
+to the CPU again.  QEMU only sent it on the rising edge, so a second
+interrupt pending behind a shared or cascaded line was lost.  OpenBSD's
+ssio(4), which services one 8259 request per interrupt, then sees IDE
+timeouts on the C3700.
+
+Track the in-service state per input (elroy_set_irq() used the vector's
+low bits while EOI cleared the input's bit) and re-deliver on EOI when
+the PCI bus still reports the input asserted.  No new state is needed.
+---
+ hw/pci-host/astro.c | 43 ++++++++++++++++++++++++-------------------
+ 1 file changed, 24 insertions(+), 19 deletions(-)
+
+diff --git a/hw/pci-host/astro.c b/hw/pci-host/astro.c
+index 80fef850f1..7114a307ea 100644
+--- a/hw/pci-host/astro.c
++++ b/hw/pci-host/astro.c
+@@ -183,6 +183,8 @@ static MemTxResult elroy_chip_read_with_attrs(void *opaque, hwaddr addr,
+ }
+ 
+ 
++static void elroy_deliver_irq(ElroyState *s, int irq);
++
+ static MemTxResult elroy_chip_write_with_attrs(void *opaque, hwaddr addr,
+                                               uint64_t val, unsigned size,
+                                               MemTxAttrs attrs)
+@@ -226,7 +228,11 @@ static MemTxResult elroy_chip_write_with_attrs(void *opaque, hwaddr addr,
+         val &= 63;
+         for (i = 0; i < ELROY_IRQS; i++) {
+             if ((s->iosapic_reg[0x10 + 2 * i] & 63) == val) {
+-                s->ilr &= ~(1ull << i);
++                s->ilr &= ~BIT(i);
++                /* a level-triggered input still asserted interrupts again */
++                if (PCI_HOST_BRIDGE(s)->bus->irq_count[i]) {
++                    elroy_deliver_irq(s, i);
++                }
+             }
+         }
+         break;
+@@ -396,28 +402,27 @@ static const PCIIOMMUOps elroy_pcihost_iommu_ops = {
+ 
+ #define CPU_IRQ_OFFSET            2
+ 
++/* Send the interrupt of input @irq to its CPU, unless it is still in service */
++static void elroy_deliver_irq(ElroyState *s, int irq)
++{
++    uint32_t val = s->iosapic_reg[0x10 + 2 * irq];
++    hwaddr cpu_hpa = UNSWIZZLE_HPA(s->iosapic_reg[0x11 + 2 * irq]);
++
++    if (!(val & IOSAPIC_IRDT_DISABLE) && cpu_hpa && !(s->ilr & BIT(irq))) {
++        s->ilr |= BIT(irq);
++        /* low nibble of val has value to write into CPU irq reg */
++        stl_be_phys(&address_space_memory, F_EXTEND(cpu_hpa), val & 63);
++    }
++}
++
+ static void elroy_set_irq(void *opaque, int irq, int level)
+ {
+     ElroyState *s = opaque;
+-    uint32_t bit;
+-    uint32_t old_ilr = s->ilr;
+-    hwaddr cpu_hpa;
+-    uint32_t val;
+-
+-    val     = s->iosapic_reg[0x10 + 2 * irq];
+-    cpu_hpa = s->iosapic_reg[0x11 + 2 * irq];
+-    /* low nibble of val has value to write into CPU irq reg */
+-    bit     = 1u << (val & (ELROY_IRQS - 1));
+-    cpu_hpa = UNSWIZZLE_HPA(cpu_hpa);
+-
+-    if (level && (!(val & IOSAPIC_IRDT_DISABLE)) && cpu_hpa) {
+-        uint32_t ena = bit & ~old_ilr;
+-        s->ilr = old_ilr | bit;
+-        if (ena != 0) {
+-            stl_be_phys(&address_space_memory, F_EXTEND(cpu_hpa), val & 63);
+-        }
++
++    if (level) {
++        elroy_deliver_irq(s, irq);
+     } else {
+-        s->ilr = old_ilr & ~bit;
++        s->ilr &= ~BIT(irq);
+     }
+ }
+ 
+-- 
+2.56.1
+

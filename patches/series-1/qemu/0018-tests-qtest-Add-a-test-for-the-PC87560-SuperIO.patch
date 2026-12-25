@@ -1,0 +1,956 @@
+From 66b948730f8c61aaa54379d50c58f6dcb2a855ba Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:25:12 +0530
+Subject: [PATCH 18/18] tests/qtest: Add a test for the PC87560 SuperIO
+
+Boot the C3700 machine with superio=ns87560 and check the chip through
+Elroy's PCI windows: the configuration space of the three functions,
+reset values and write masks of function 1, the interrupt path from the
+router through the 8259s to the CPU with the access patterns of the
+Linux and BSD drivers, the IDE legacy and native decoding, the OHCI
+registers, the floppy controller commands and configuration mode, the
+8237 high pages, the 8254 and system ports, the UART register banks, the
+ECP registers, the power management block, and migration of the chip
+state.
+---
+ MAINTAINERS                |   1 +
+ tests/qtest/meson.build    |   3 +-
+ tests/qtest/ns87560-test.c | 900 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 903 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/ns87560-test.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index c82f37ee50..08158f6ba0 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -1384,6 +1384,7 @@ F: hw/isa/ns87560.c
+ F: hw/ide/ns87415.c
+ F: hw/usb/hcd-ohci-ns87560.c
+ F: include/hw/isa/ns87560.h
++F: tests/qtest/ns87560-test.c
+ 
+ Hexagon Machines
+ ----------------
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ff4bf9528a..2d790dd1c8 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -161,7 +161,8 @@ qtests_hppa = \
+   (config_all_accel.has_key('CONFIG_TCG') and \
+    config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hppa-fpu-test'] : []) + \
+   qtests_filter + \
+-  (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : [])
++  (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_NS87560') ? ['ns87560-test'] : [])
+ 
+ qtests_loongarch64 = qtests_filter + \
+   (config_all_devices.has_key('CONFIG_LOONGARCH_VIRT') ? ['numa-test'] : []) + \
+diff --git a/tests/qtest/ns87560-test.c b/tests/qtest/ns87560-test.c
+new file mode 100644
+index 0000000000..5afe806e06
+--- /dev/null
++++ b/tests/qtest/ns87560-test.c
+@@ -0,0 +1,900 @@
++/*
++ * QTest for the PC87560 SuperIO of the HP C3700
++ *
++ * Copyright (c) 2026 Soumyajyotii Ssarkar
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "libqtest.h"
++#include "qobject/qdict.h"
++
++#define ELROY0_HPA          0xfffffffffed30000ULL
++#define ELROY_CFG_ADDR      0x40
++#define ELROY_CFG_DATA      0x48
++
++#define ELROY0_IO           0xfffffffffee00000ULL
++#define LIO_PATH            "/machine/ns87560/lio"
++#define SRC_SP1             0
++#define SRC_SP2             1
++
++#define IOSAPIC_REG_SELECT  0x800
++#define IOSAPIC_REG_WINDOW  0x810
++#define IOSAPIC_REG_EOI     0x840
++#define NS87560_IOSAPIC_IN  0
++
++#define NS87560_SLOT        0x0e
++#define CFG(fn, off)        ((NS87560_SLOT << 11) | ((fn) << 8) | (off))
++
++/* Elroy registers are little-endian */
++static uint32_t cfg_readl(QTestState *qts, int fn, int off)
++{
++    qtest_writel(qts, ELROY0_HPA + ELROY_CFG_ADDR, bswap32(CFG(fn, off)));
++    return bswap32(qtest_readl(qts, ELROY0_HPA + ELROY_CFG_DATA));
++}
++
++static void cfg_writel(QTestState *qts, int fn, int off, uint32_t val)
++{
++    qtest_writel(qts, ELROY0_HPA + ELROY_CFG_ADDR, bswap32(CFG(fn, off)));
++    qtest_writel(qts, ELROY0_HPA + ELROY_CFG_DATA, bswap32(val));
++}
++
++static uint8_t cfg_readb(QTestState *qts, int fn, int off)
++{
++    return cfg_readl(qts, fn, off & ~3) >> (8 * (off & 3));
++}
++
++static void test_ids(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    int fn;
++
++    for (fn = 0; fn < 3; fn++) {
++        g_assert_cmphex(cfg_readl(qts, fn, 0x00) & 0xffff, ==, 0x100b);
++        g_assert_cmphex((cfg_readl(qts, fn, 0x0c) >> 16) & 0xff, ==, 0x80);
++    }
++    g_assert_cmphex(cfg_readl(qts, 0, 0x00) >> 16, ==, 0x0002);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x08) >> 8, ==, 0x01018a);
++    g_assert_cmphex((cfg_readl(qts, 0, 0x3c) >> 8) & 0xff, ==, 0);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x00) >> 16, ==, 0x000e);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x08), ==, 0x06800001);
++    g_assert_cmphex((cfg_readl(qts, 1, 0x3c) >> 8) & 0xff, ==, 0);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x00) >> 16, ==, 0x0012);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x08), ==, 0x0c031002);
++    g_assert_cmphex((cfg_readl(qts, 2, 0x3c) >> 8) & 0xff, ==, 4);
++    for (fn = 3; fn < 8; fn++) {
++        g_assert_cmphex(cfg_readl(qts, fn, 0x00) & 0xffff, ==, 0xffff);
++    }
++    qtest_quit(qts);
++}
++
++/* Function 1 reset values */
++static void test_lio_reset(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    static const uint8_t ircr[] = { 0x34, 0x65, 0xfe, 0x00, 0x00, 0xc1,
++                                    0x00, 0x00, 0x00 };
++    int i;
++
++    g_assert_cmphex(cfg_readl(qts, 1, 0x04) & 0xffff, ==, 0x000f);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x58), ==, 0xffbf0024);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x5e), ==, 0x10);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x63), ==, 0x67);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x67), ==, 0x00);
++    for (i = 0; i < ARRAY_SIZE(ircr); i++) {
++        g_assert_cmphex(cfg_readb(qts, 1, 0x69 + i), ==, ircr[i]);
++    }
++    g_assert_cmphex((cfg_readl(qts, 1, 0x70) >> 16), ==, 0x4c88);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x7e), ==, 0x01);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x84), ==, 0x00000060);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x88), ==, 0x00000801);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x8c), ==, 0xffffff01);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x90), ==, 0x000003f1);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x94), ==, 0x000003f9);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x98), ==, 0x000002f9);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x9c), ==, 0x00000379);
++    g_assert_cmphex(cfg_readl(qts, 1, 0xa0), ==, 0);
++    qtest_quit(qts);
++}
++
++/* The dword writes of Linux drivers/parisc/superio.c read back intact */
++static void test_lio_linux_writes(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    cfg_writel(qts, 1, 0x64, 0x82000000);
++    cfg_writel(qts, 1, 0x68, 0x07654300);
++    cfg_writel(qts, 1, 0x6c, 0x00001000);
++    cfg_writel(qts, 1, 0x70, 0x4c880000);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x64), ==, 0x82000000);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x68), ==, 0x07654300);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x6c), ==, 0x00001000);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x70), ==, 0x4c880000);
++    qtest_quit(qts);
++}
++
++/* Reserved bits stay 0, read-only registers keep their value */
++static void test_lio_masks(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    cfg_writel(qts, 1, 0x64, 0xffffffff);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x67), ==, 0xfa);
++    cfg_writel(qts, 1, 0x68, 0x000000ff);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x68), ==, 0xde);
++    cfg_writel(qts, 1, 0x70, 0x0000ff00);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x71), ==, 0x0f);
++    cfg_writel(qts, 1, 0x5c, 0x00ff0000);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x5e), ==, 0x10);
++    cfg_writel(qts, 1, 0x94, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x94), ==, 0xfffffff9);
++    cfg_writel(qts, 1, 0xa0, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 1, 0xa0), ==, 0);
++    cfg_writel(qts, 1, 0x70, 0x12490000);
++    g_assert_cmphex(cfg_readl(qts, 1, 0x70) >> 16, ==, 0x4688);
++    qtest_quit(qts);
++}
++
++static void outb(QTestState *qts, uint16_t port, uint8_t val)
++{
++    qtest_writeb(qts, ELROY0_IO + port, val);
++}
++
++static uint8_t inb(QTestState *qts, uint16_t port)
++{
++    return qtest_readb(qts, ELROY0_IO + port);
++}
++
++/* Router -> 8259 -> CPUINT, acknowledge by POLL + specific EOI (Linux) */
++static void test_irq_route(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    qtest_irq_intercept_out_named(qts, LIO_PATH, "intr");
++    /* 8259 setup of Linux drivers/parisc/superio.c */
++    outb(qts, 0x20, 0x11); outb(qts, 0x21, 0x00);
++    outb(qts, 0x21, 0x04); outb(qts, 0x21, 0x01);
++    outb(qts, 0x21, 0x01);
++    outb(qts, 0xa0, 0x11); outb(qts, 0xa1, 0x08);
++    outb(qts, 0xa1, 0x02); outb(qts, 0xa1, 0x01);
++    outb(qts, 0xa1, 0xff);
++    cfg_writel(qts, 1, 0x64, 0x08000000);
++    cfg_writel(qts, 1, 0x68, 0x07654300);
++    g_assert_false(qtest_get_irq(qts, 0));
++
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 1);
++    g_assert_true(qtest_get_irq(qts, 0));
++    outb(qts, 0x20, 0x0c);
++    g_assert_cmphex(inb(qts, 0x20), ==, 0x83);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 0);
++    outb(qts, 0x20, 0x63);
++    g_assert_false(qtest_get_irq(qts, 0));
++
++    /* Rerouting an asserted source away lowers the 8259 input */
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 1);
++    g_assert_true(qtest_get_irq(qts, 0));
++    cfg_writel(qts, 1, 0x68, 0x07654000);
++    g_assert_false(qtest_get_irq(qts, 0));
++    qtest_quit(qts);
++}
++
++/* ICW1.LTIM is ignored: trigger mode comes only from the ELCR */
++static void test_irq_ltim_ignored(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    qtest_irq_intercept_out_named(qts, LIO_PATH, "intr");
++    outb(qts, 0x20, 0x19); outb(qts, 0x21, 0x00);
++    outb(qts, 0x21, 0x04); outb(qts, 0x21, 0x01);
++    outb(qts, 0x21, 0x01);
++    cfg_writel(qts, 1, 0x68, 0x07654300);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 1);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 0);
++    /* Edge-triggered: the request stays latched after the input drops */
++    g_assert_true(qtest_get_irq(qts, 0));
++    qtest_quit(qts);
++}
++
++static void elroy_writel(QTestState *qts, int reg, uint32_t val)
++{
++    qtest_writel(qts, ELROY0_HPA + reg, bswap32(val));
++}
++
++static void iosapic_set_vector(QTestState *qts, int vec)
++{
++    elroy_writel(qts, IOSAPIC_REG_SELECT, 0x10 + 2 * NS87560_IOSAPIC_IN);
++    elroy_writel(qts, IOSAPIC_REG_WINDOW, vec);
++}
++
++/* The CPU does not run under qtest, so EIRR only accumulates bits. */
++static uint64_t cpu_eirr(QTestState *qts)
++{
++    g_autofree char *regs = qtest_hmp(qts, "info registers");
++    char *p = strstr(regs, "EIRR ");
++
++    g_assert_nonnull(p);
++    return g_ascii_strtoull(p + 5, NULL, 16);
++}
++
++#define EIRR_BIT(vec)   (1ull << (31 - (vec)))
++
++/* A second pending interrupt reaches the CPU after the first is serviced */
++static void test_irq_two_sources(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, 0x20, 0x11); outb(qts, 0x21, 0x00);
++    outb(qts, 0x21, 0x04); outb(qts, 0x21, 0x01);
++    outb(qts, 0x21, 0xff); outb(qts, 0x20, 0xc2);
++    outb(qts, 0xa0, 0x11); outb(qts, 0xa1, 0x00);
++    outb(qts, 0xa1, 0x02); outb(qts, 0xa1, 0x01);
++    outb(qts, 0x21, 0xff); outb(qts, 0x20, 0x68);
++    outb(qts, 0x21, 0xe7);
++    cfg_writel(qts, 1, 0x68, 0x07654300);
++    iosapic_set_vector(qts, 5);
++    g_assert_cmphex(cpu_eirr(qts) & EIRR_BIT(5), ==, 0);
++
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 1);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP2, 1);
++    g_assert_cmphex(cpu_eirr(qts) & EIRR_BIT(5), !=, 0);
++
++    /* A different vector makes the second delivery visible. */
++    iosapic_set_vector(qts, 6);
++    outb(qts, 0x20, 0x0c);
++    g_assert_cmphex(inb(qts, 0x20), ==, 0x83);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", SRC_SP1, 0);
++    g_assert_cmphex(cpu_eirr(qts) & EIRR_BIT(6), ==, 0);
++    outb(qts, 0x20, 0x63);
++    elroy_writel(qts, IOSAPIC_REG_EOI, 6);
++    g_assert_cmphex(cpu_eirr(qts) & EIRR_BIT(6), !=, 0);
++
++    outb(qts, 0x20, 0x0c);
++    g_assert_cmphex(inb(qts, 0x20), ==, 0x84);
++    qtest_quit(qts);
++}
++
++/* Linux superio_fixup_pci() switches both IDE channels to native mode */
++static void test_ide_progif(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    cfg_writel(qts, 0, 0x08, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x08), ==, 0x01018f03);
++    cfg_writel(qts, 0, 0x40, 0xffffffff);
++    g_assert_cmphex(cfg_readb(qts, 0, 0x43) & 3, ==, 0);
++    g_assert_cmphex((cfg_readl(qts, 0, 0x3c) >> 8) & 0xff, ==, 0);
++    qtest_quit(qts);
++}
++
++/* SP1 base register relocates the UART; 5Ah bit 1 disables it */
++#define IDE_PATH        "/machine/ns87560/ide"
++#define IDE_ARGS        "-machine C3700,superio=ns87560 -nodefaults " \
++                        "-drive if=ide,index=0,file=null-co://,format=raw"
++#define IDE_CMD_BASE    0x1000
++#define IDE_CTL_BASE    0x1010
++#define IDE_BM_BASE     0x1020
++
++static void ide_go_native(QTestState *qts)
++{
++    cfg_writel(qts, 0, 0x10, IDE_CMD_BASE);
++    cfg_writel(qts, 0, 0x14, IDE_CTL_BASE);
++    cfg_writel(qts, 0, 0x20, IDE_BM_BASE);
++    cfg_writel(qts, 0, 0x08, 0x01018f00);
++}
++
++/* IDE function reset values and write masks */
++static void test_ide_regs(void)
++{
++    QTestState *qts = qtest_init(IDE_ARGS);
++    static const uint32_t bars[] = {
++        0xfffffff9, 0xfffffffd, 0xfffffff9, 0xfffffffd, 0xfffffff1
++    };
++    int i;
++
++    for (i = 0; i < 5; i++) {
++        g_assert_cmphex(cfg_readl(qts, 0, 0x10 + 4 * i), ==, bars[i]);
++    }
++    g_assert_cmphex(cfg_readl(qts, 0, 0x04) & 0xffff, ==, 0x0005);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x40), ==, 0x00000000);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x44), ==, 0x00008585);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x54), ==, 0x0000eeb7);
++    cfg_writel(qts, 0, 0x44, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x44), ==, 0x0000ffff);
++    cfg_writel(qts, 0, 0x40, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 0, 0x40), ==, 0x00fb3ff2);
++    qtest_quit(qts);
++}
++
++/* Legacy ports, 5Ah channel enable and native BARs */
++static void test_ide_decode(void)
++{
++    QTestState *qts = qtest_init(IDE_ARGS);
++    uint32_t fer = cfg_readl(qts, 1, 0x58);
++
++    g_assert_cmphex(inb(qts, 0x1f7), ==, 0x50);
++    cfg_writel(qts, 1, 0x58, fer & ~(1u << 18));
++    g_assert_cmphex(inb(qts, 0x1f7), ==, 0xff);
++    cfg_writel(qts, 1, 0x58, fer);
++    g_assert_cmphex(inb(qts, 0x1f7), ==, 0x50);
++
++    ide_go_native(qts);
++    g_assert_cmphex(cfg_readb(qts, 0, 0x09), ==, 0x8f);
++    g_assert_cmphex(inb(qts, 0x1f7), ==, 0xff);
++    g_assert_cmphex(inb(qts, IDE_CMD_BASE + 7), ==, 0x50);
++    g_assert_cmphex(inb(qts, IDE_CTL_BASE + 2), ==, 0x50);
++    /* Native mode is gated by 5Ah too */
++    cfg_writel(qts, 1, 0x58, fer & ~(1u << 18));
++    g_assert_cmphex(inb(qts, IDE_CMD_BASE + 7), ==, 0xff);
++    qtest_quit(qts);
++}
++
++/* A drive interrupt sets BM status, reaches the router unless masked */
++static void test_ide_irq_erratum(void)
++{
++    QTestState *qts = qtest_init(IDE_ARGS);
++
++    qtest_irq_intercept_out_named(qts, IDE_PATH, "isa-irq");
++    ide_go_native(qts);
++    outb(qts, IDE_CMD_BASE + 6, 0xa0);
++    outb(qts, IDE_CMD_BASE + 7, 0xec);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_cmphex(inb(qts, IDE_BM_BASE + 2) & 0x04, ==, 0x04);
++
++    cfg_writel(qts, 0, 0x40, 0x00000100);
++    g_assert_false(qtest_get_irq(qts, 0));
++    cfg_writel(qts, 0, 0x40, 0);
++    g_assert_true(qtest_get_irq(qts, 0));
++
++    outb(qts, IDE_BM_BASE, 0x04);
++    g_assert_cmphex(inb(qts, IDE_BM_BASE + 2) & 0x04, ==, 0);
++    g_assert_cmphex(inb(qts, IDE_BM_BASE), ==, 0);
++
++    inb(qts, IDE_CMD_BASE + 7);
++    g_assert_false(qtest_get_irq(qts, 0));
++    /* Device Control writes are shadowed per drive (58h: channel 1, drive 0) */
++    outb(qts, IDE_CTL_BASE + 2, 0x02);
++    g_assert_cmphex(cfg_readb(qts, 0, 0x58), ==, 0x02);
++    qtest_quit(qts);
++}
++
++#define ELROY0_MEM          0xf4000000u
++#define ELROY0_MEM_CPU      0xfffffffff4000000ULL
++#define OHCI_BAR            0xf4100000u
++#define NUSB_BAR            0xf4101000u
++
++/* qtest runs no firmware: map Astro's distributed LMMIO window */
++#define ASTRO_HPA_CPU       0xfffffffffed00000ULL
++#define ASTRO_LMMIO_ROUTE   0x370
++
++static void lmmio_enable(QTestState *qts)
++{
++    qtest_writeq(qts, ASTRO_HPA_CPU + ASTRO_LMMIO_ROUTE,
++                 bswap64(22ULL << 58));
++}
++
++static uint32_t mem_readl(QTestState *qts, uint32_t pci_addr)
++{
++    return bswap32(qtest_readl(qts, ELROY0_MEM_CPU + pci_addr - ELROY0_MEM));
++}
++
++static void mem_writel(QTestState *qts, uint32_t pci_addr, uint32_t val)
++{
++    qtest_writel(qts, ELROY0_MEM_CPU + pci_addr - ELROY0_MEM, bswap32(val));
++}
++
++/* Function 2 configuration space */
++static void test_usb_config(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    g_assert_cmphex(cfg_readl(qts, 2, 0x04), ==, 0x02000000);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x3c), ==, 0x000004ff);
++    cfg_writel(qts, 2, 0x04, 0xffff);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x04) & 0xffff, ==, 0x0147);
++    cfg_writel(qts, 2, 0x10, 0xffffffff);
++    cfg_writel(qts, 2, 0x14, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x10), ==, 0xfffff000);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x14), ==, 0xfffff000);
++    cfg_writel(qts, 2, 0x40, 0xffffffff);
++    g_assert_cmphex(cfg_readl(qts, 2, 0x40), ==, 0);
++    qtest_quit(qts);
++}
++
++/* OHCI registers, root hub ports and NUSBBAR reset values */
++static void test_usb_regs(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults "
++                                 "-device usb-kbd,port=2");
++
++    lmmio_enable(qts);
++    cfg_writel(qts, 2, 0x10, OHCI_BAR);
++    cfg_writel(qts, 2, 0x14, NUSB_BAR);
++    cfg_writel(qts, 2, 0x04, 0x0006);
++    g_assert_cmphex(mem_readl(qts, OHCI_BAR + 0x00), ==, 0x00000110);
++    g_assert_cmphex(mem_readl(qts, OHCI_BAR + 0x48) & 0xff, ==, 3);
++    g_assert_cmphex(mem_readl(qts, OHCI_BAR + 0x54) & 1, ==, 0);
++    g_assert_cmphex(mem_readl(qts, OHCI_BAR + 0x58) & 1, ==, 1);
++    mem_writel(qts, OHCI_BAR + 0x100, 0xffffffff);
++    g_assert_cmphex(mem_readl(qts, OHCI_BAR + 0x100), ==, 0);
++
++    g_assert_cmphex(mem_readl(qts, NUSB_BAR + 0x00), ==, 0x00000014);
++    g_assert_cmphex(mem_readl(qts, NUSB_BAR + 0x34), ==, 0x000a0a0a);
++    mem_writel(qts, NUSB_BAR + 0x00, 0xffffffff);
++    g_assert_cmphex(mem_readl(qts, NUSB_BAR + 0x00), ==, 0xff0103ff);
++    qtest_quit(qts);
++}
++
++static uint8_t fdc_cmd(QTestState *qts, const uint8_t *bytes, int n)
++{
++    int i;
++
++    for (i = 0; i < n; i++) {
++        outb(qts, 0x3f5, bytes[i]);
++    }
++    return inb(qts, 0x3f4);
++}
++
++/* PC87560 FDC commands PART ID and MODE */
++static void test_fdc_commands(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    static const uint8_t partid[] = { 0x18 };
++    static const uint8_t version[] = { 0x10 };
++    static const uint8_t mode[] = { 0x01, 0x00, 0x00, 0xc8, 0x00 };
++
++    g_assert_cmphex(fdc_cmd(qts, partid, 1) & 0xd0, ==, 0xd0);
++    g_assert_cmphex(inb(qts, 0x3f5), ==, 0x73);
++    fdc_cmd(qts, version, 1);
++    g_assert_cmphex(inb(qts, 0x3f5), ==, 0x90);
++    /* MODE takes four parameters and has no result phase */
++    g_assert_cmphex(fdc_cmd(qts, mode, 5), ==, 0x80);
++    qtest_quit(qts);
++}
++
++/* FDC configuration mode */
++static void test_fdc_config_mode(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, 0x3f0, 0x55);
++    outb(qts, 0x3f0, 0x00);
++    g_assert_cmphex(inb(qts, 0x3f1), !=, 0x10);
++
++    cfg_writel(qts, 1, 0x5c, 0x00000100);
++    outb(qts, 0x3f0, 0x55);
++    outb(qts, 0x3f0, 0x00);
++    g_assert_cmphex(inb(qts, 0x3f1), ==, 0x10);
++    outb(qts, 0x3f0, 0x07);
++    g_assert_cmphex(inb(qts, 0x3f1), ==, 0x05);
++    outb(qts, 0x3f1, 0x12);
++    g_assert_cmphex(inb(qts, 0x3f1), ==, 0x12);
++    outb(qts, 0x3f0, 0x00);
++    outb(qts, 0x3f1, 0xff);
++    g_assert_cmphex(inb(qts, 0x3f1), ==, 0x10);
++    outb(qts, 0x3f0, 0xaa);
++    g_assert_cmphex(inb(qts, 0x3f1), !=, 0x10);
++    qtest_quit(qts);
++}
++
++/* 8237 high pages, cleared by low page or base address writes */
++static void test_dma_hipage(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    uint32_t fer;
++
++    outb(qts, 0x483, 0x12);
++    g_assert_cmphex(inb(qts, 0x483), ==, 0x12);
++    outb(qts, 0x83, 0x05);
++    g_assert_cmphex(inb(qts, 0x483), ==, 0);
++
++    outb(qts, 0x48b, 0x34);
++    g_assert_cmphex(inb(qts, 0x48b), ==, 0x34);
++    outb(qts, 0xc4, 0x00);
++    g_assert_cmphex(inb(qts, 0x48b), ==, 0);
++    g_assert_cmphex(inb(qts, 0x484), ==, 0);
++
++    fer = cfg_readl(qts, 1, 0x58);
++    cfg_writel(qts, 1, 0x58, fer & ~(1u << 27));
++    outb(qts, 0x483, 0x56);
++    g_assert_cmphex(inb(qts, 0x483), ==, 0xff);
++    qtest_quit(qts);
++}
++
++/* 8254, port 61h and the 5Ah decode */
++static void test_pit(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    uint32_t fer;
++    uint8_t a, b;
++
++    outb(qts, 0x61, 0x01);
++    outb(qts, 0x43, 0xb0);
++    outb(qts, 0x42, 0x34);
++    outb(qts, 0x42, 0x12);
++    outb(qts, 0x43, 0x80);
++    g_assert_cmphex(inb(qts, 0x42), ==, 0x34);
++    g_assert_cmphex(inb(qts, 0x42), ==, 0x12);
++
++    a = inb(qts, 0x61);
++    b = inb(qts, 0x61);
++    g_assert_cmphex(a & 0x2f, ==, 0x01);
++    g_assert_cmphex((a ^ b) & 0x10, ==, 0x10);
++    qtest_clock_step(qts, 10 * 1000 * 1000);
++    g_assert_cmphex(inb(qts, 0x61) & 0x20, ==, 0x20);
++
++    fer = cfg_readl(qts, 1, 0x58);
++    cfg_writel(qts, 1, 0x58, fer & ~(1u << 26));
++    outb(qts, 0x43, 0x80);
++    g_assert_cmphex(inb(qts, 0x42), ==, 0xff);
++    qtest_quit(qts);
++}
++
++/* Port 92h sticky bits and APM storage */
++static void test_fixed_ports(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, 0x92, 0xff);
++    g_assert_cmphex(inb(qts, 0x92), ==, 0x2b);
++    outb(qts, 0x92, 0x00);
++    g_assert_cmphex(inb(qts, 0x92), ==, 0x28);
++    outb(qts, 0xb2, 0x5a);
++    outb(qts, 0xb3, 0xa5);
++    g_assert_cmphex(inb(qts, 0xb2), ==, 0x5a);
++    g_assert_cmphex(inb(qts, 0xb3), ==, 0xa5);
++    qtest_quit(qts);
++}
++
++#define SP1     0x3f8
++
++/* SCC register banks */
++static void test_uart_banks(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, SP1 + 3, 0xe4);
++    g_assert_cmphex(inb(qts, SP1 + 0), ==, 0x20);
++    g_assert_cmphex(inb(qts, SP1 + 1), ==, 0x00);
++    g_assert_cmphex(inb(qts, SP1 + 3), ==, 0xe4);
++
++    /* Bank 2 divisor: no fallback, visible through bank 1 */
++    outb(qts, SP1 + 3, 0xe0);
++    outb(qts, SP1 + 0, 0x0c);
++    outb(qts, SP1 + 1, 0x00);
++    g_assert_cmphex(inb(qts, SP1 + 0), ==, 0x0c);
++    outb(qts, SP1 + 3, 0x83);
++    g_assert_cmphex(inb(qts, SP1 + 0), ==, 0x0c);
++    outb(qts, SP1 + 3, 0x03);
++    outb(qts, SP1 + 3, 0xe4);
++    g_assert_cmphex(inb(qts, SP1 + 1), ==, 0x03);
++
++    /* Extended mode: IER bits 7:4; a bank 1 divisor access falls back */
++    outb(qts, SP1 + 3, 0xe0);
++    outb(qts, SP1 + 2, 0x01);
++    outb(qts, SP1 + 3, 0x03);
++    outb(qts, SP1 + 1, 0xf0);
++    g_assert_cmphex(inb(qts, SP1 + 1), ==, 0xf0);
++    outb(qts, SP1 + 3, 0x83);
++    inb(qts, SP1 + 0);
++    outb(qts, SP1 + 3, 0xe0);
++    g_assert_cmphex(inb(qts, SP1 + 2), ==, 0x00);
++    outb(qts, SP1 + 3, 0x03);
++    g_assert_cmphex(inb(qts, SP1 + 1), ==, 0x00);
++
++    /* Divisor lock: bank 1 offsets 0/1 become scratch storage */
++    outb(qts, SP1 + 3, 0xe0);
++    outb(qts, SP1 + 4, 0x80);
++    outb(qts, SP1 + 3, 0x83);
++    outb(qts, SP1 + 0, 0x55);
++    g_assert_cmphex(inb(qts, SP1 + 0), ==, 0x55);
++    outb(qts, SP1 + 3, 0xe0);
++    g_assert_cmphex(inb(qts, SP1 + 0), ==, 0x0c);
++    qtest_quit(qts);
++}
++
++/* MCR.OUT2 gates the UART interrupt in non-extended mode (p.338) */
++static void test_uart_out2(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, 0x20, 0x0a);
++    outb(qts, SP1 + 1, 0x02);
++    g_assert_cmphex(inb(qts, 0x20) & 0x10, ==, 0);
++    outb(qts, SP1 + 4, 0x08);
++    g_assert_cmphex(inb(qts, 0x20) & 0x10, ==, 0x10);
++    qtest_quit(qts);
++}
++
++#define ECP     (0x378 + 0x400)
++
++/* ECP registers at PPBAR+400h, enabled by 5Fh */
++static void test_pp_ecp(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults "
++                                 "-parallel null");
++
++    g_assert_cmphex(inb(qts, ECP + 2), ==, 0xff);
++    cfg_writel(qts, 1, 0x5c, 0x04000000);
++    g_assert_cmphex(inb(qts, ECP + 2), ==, 0x15);
++
++    outb(qts, ECP + 2, 0xe0);
++    g_assert_cmphex(inb(qts, ECP + 0), ==, 0x14);
++
++    outb(qts, ECP + 2, 0xc0);
++    outb(qts, ECP + 0, 0x11);
++    outb(qts, ECP + 0, 0x22);
++    g_assert_cmphex(inb(qts, ECP + 2) & 0x03, ==, 0);
++    g_assert_cmphex(inb(qts, ECP + 0), ==, 0x11);
++    g_assert_cmphex(inb(qts, ECP + 0), ==, 0x22);
++    g_assert_cmphex(inb(qts, ECP + 2) & 0x03, ==, 0x01);
++
++    /* Forward FIFO mode: serviceIntr is set once software clears it */
++    outb(qts, ECP + 2, 0x40);
++    g_assert_cmphex(inb(qts, ECP + 2) & 0x04, ==, 0x04);
++    outb(qts, 0x20, 0x0a);
++    g_assert_cmphex(inb(qts, 0x20) & 0x20, ==, 0x20);
++
++    cfg_writel(qts, 1, 0x5c, 0);
++    g_assert_cmphex(inb(qts, ECP + 2), ==, 0xff);
++    qtest_quit(qts);
++}
++
++/* PM block: not decoded until PMBAR is programmed */
++static void test_pm_block(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    g_assert_cmphex(inb(qts, 0xc04), ==, 0xff);
++    cfg_writel(qts, 1, 0x8c, 0x00000c00);
++    g_assert_cmphex(inb(qts, 0xc04), ==, 0x3f);
++    outb(qts, 0xc03, 0x12);
++    g_assert_cmphex(inb(qts, 0xc03), ==, 0x12);
++    outb(qts, 0xc10, 0xff);
++    g_assert_cmphex(inb(qts, 0xc10), ==, 0);
++    g_assert_cmphex(inb(qts, 0xcb0), ==, 0);
++    /* GPIO data: only pins set as outputs in 7Ah read back */
++    cfg_writel(qts, 1, 0x78, 0x000f0000);
++    outb(qts, 0xc00, 0xff);
++    g_assert_cmphex(inb(qts, 0xc00), ==, 0x0f);
++    qtest_quit(qts);
++}
++
++#define MIG_ARGS    "-machine C3700,superio=ns87560 -nodefaults " \
++                    "-parallel null " \
++                    "-drive if=ide,index=0,file=null-co://,format=raw"
++
++static void wait_migration(QTestState *qts)
++{
++    for (;;) {
++        QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
++        QDict *ret = qdict_get_qdict(rsp, "return");
++        const char *st = qdict_haskey(ret, "status") ?
++                         qdict_get_str(ret, "status") : "none";
++        bool done = !strcmp(st, "completed");
++
++        g_assert(strcmp(st, "failed"));
++        qobject_unref(rsp);
++        if (done) {
++            return;
++        }
++        g_usleep(10000);
++    }
++}
++
++/* Migrate a programmed chip and check its state and decode */
++static void test_migration(void)
++{
++    g_autofree char *path = g_strdup_printf("%s/ns87560-mig-%d",
++                                            g_get_tmp_dir(), getpid());
++    g_autofree char *uri = g_strdup_printf("file:%s", path);
++    QTestState *src = qtest_init(MIG_ARGS);
++    QTestState *dst;
++
++    outb(src, 0x21, 0xa5);
++    cfg_writel(src, 1, 0x94, 0x3e9);
++    cfg_writel(src, 1, 0x64, 0x10u << 24);
++    outb(src, 0x3e8 + 1, 0x02);
++    outb(src, 0x3e8 + 4, 0x08);
++    outb(src, 0x3e8 + 7, 0x5a);
++    outb(src, 0x3e8 + 3, 0xe4);
++    ide_go_native(src);
++    cfg_writel(src, 1, 0x5c, 0x04000100);
++    outb(src, 0x3f0, 0x55);
++    outb(src, 0x3f0, 0x07);
++    outb(src, 0x3f1, 0x12);
++    outb(src, 0x483, 0x34);
++    outb(src, 0x92, 0x02);
++    cfg_writel(src, 1, 0x8c, 0xc00);
++    outb(src, 0xc03, 0x56);
++    outb(src, 0x778 + 2, 0xc0);
++    outb(src, 0x778, 0x78);
++    lmmio_enable(src);
++    cfg_writel(src, 2, 0x14, NUSB_BAR);
++    cfg_writel(src, 2, 0x04, 0x0006);
++    mem_writel(src, NUSB_BAR, 0x00000300);
++
++    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
++                             "{ 'uri': %s } }", uri);
++    wait_migration(src);
++    qtest_quit(src);
++
++    dst = qtest_initf(MIG_ARGS " -incoming file:%s", path);
++    wait_migration(dst);
++    /* Astro does not rebuild its LMMIO window on load: program it again */
++    lmmio_enable(dst);
++
++    g_assert_cmphex(inb(dst, 0x21), ==, 0xa5);
++    g_assert_cmphex(inb(dst, 0x3e8 + 3), ==, 0xe4);
++    g_assert_cmphex(inb(dst, 0x3e8 + 0), ==, 0x20);
++    outb(dst, 0x3e8 + 3, 0x03);
++    /* The pending level survived, and releasing it reaches the 8259 */
++    outb(dst, 0x20, 0x0a);
++    g_assert_cmphex(inb(dst, 0x20) & 0x10, ==, 0x10);
++    outb(dst, 0x3e8 + 1, 0x00);
++    g_assert_cmphex(inb(dst, 0x20) & 0x10, ==, 0);
++    g_assert_cmphex(inb(dst, 0x3e8 + 7), ==, 0x5a);
++    g_assert_cmphex(cfg_readb(dst, 0, 0x09), ==, 0x8f);
++    g_assert_cmphex(inb(dst, IDE_CMD_BASE + 7), ==, 0x50);
++    g_assert_cmphex(inb(dst, 0x1f7), ==, 0xff);
++    g_assert_cmphex(inb(dst, 0x3f1), ==, 0x12);
++    g_assert_cmphex(inb(dst, 0x483), ==, 0x34);
++    g_assert_cmphex(inb(dst, 0x92), ==, 0x02);
++    g_assert_cmphex(inb(dst, 0xc03), ==, 0x56);
++    g_assert_cmphex(inb(dst, 0x778), ==, 0x78);
++    g_assert_cmphex(mem_readl(dst, NUSB_BAR), ==, 0x00000300);
++    qtest_quit(dst);
++    unlink(path);
++}
++
++/* ssio(4) of OpenBSD/NetBSD: poll the master PIC, check spurious IRQ 7 */
++static int ssio_poll(QTestState *qts)
++{
++    int irq;
++
++    outb(qts, 0x20, 0x0c);
++    irq = inb(qts, 0x20) & 0x07;
++    if (irq == 7) {
++        outb(qts, 0x20, 0x0b);
++        if (!(inb(qts, 0x20) & 0x80)) {
++            return -1;
++        }
++    }
++    return irq;
++}
++
++/* The access pattern of the BSD ssio(4) driver */
++static void test_bsd_ssio(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++    uint32_t r;
++
++    qtest_irq_intercept_out_named(qts, LIO_PATH, "intr");
++    r = cfg_readl(qts, 1, 0x64);
++    cfg_writel(qts, 1, 0x64, (r & 0x00ffffff) | (0x22u << 24));
++    cfg_writel(qts, 1, 0x68, (0x34 << 8) | (0x07 << 16) | (0x05 << 24));
++    cfg_writel(qts, 1, 0x6c, 0x10 << 8);
++    g_assert_cmphex(cfg_readb(qts, 1, 0x67), ==, 0x22);
++
++    outb(qts, 0x20, 0x11); outb(qts, 0x21, 0x00);
++    outb(qts, 0x21, 0x04); outb(qts, 0x21, 0x01);
++    outb(qts, 0x20, 0xc2);
++    outb(qts, 0xa0, 0x11); outb(qts, 0xa1, 0x00);
++    outb(qts, 0xa1, 0x02); outb(qts, 0xa1, 0x01);
++    outb(qts, 0x21, 0x00); outb(qts, 0xa1, 0x00);
++    g_assert_false(qtest_get_irq(qts, 0));
++    /* Nothing pending: poll word bit 7 clear (ssio then EOIs level 0) */
++    outb(qts, 0x20, 0x0c);
++    g_assert_cmphex(inb(qts, 0x20) & 0x80, ==, 0);
++
++    /* IDE1 (level) and USB INTD (level) pending together: 5 before 1 */
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 4, 1);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 9, 1);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_cmpint(ssio_poll(qts), ==, 5);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 4, 0);
++    outb(qts, 0x20, 0x65);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_cmpint(ssio_poll(qts), ==, 1);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 9, 0);
++    outb(qts, 0x20, 0x61);
++    g_assert_false(qtest_get_irq(qts, 0));
++
++    /* Parallel port on IRQ 7 (edge): a real request, not spurious */
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 2, 1);
++    qtest_set_irq_in(qts, LIO_PATH, "router-in", 2, 0);
++    g_assert_cmpint(ssio_poll(qts), ==, 7);
++    outb(qts, 0x20, 0x67);
++
++    /* The 8254 counts from reset: ssio unmasks IRQ 0 and sees it */
++    qtest_clock_step(qts, 100 * 1000 * 1000);
++    g_assert_cmpint(ssio_poll(qts), ==, 0);
++    outb(qts, 0x20, 0x60);
++    qtest_quit(qts);
++}
++
++static void test_uart_relocate(void)
++{
++    QTestState *qts = qtest_init("-machine C3700,superio=ns87560 -nodefaults");
++
++    outb(qts, 0x3ff, 0x5a);
++    g_assert_cmphex(inb(qts, 0x3ff), ==, 0x5a);
++    cfg_writel(qts, 1, 0x94, 0x3e8);
++    outb(qts, 0x3ef, 0xa5);
++    g_assert_cmphex(inb(qts, 0x3ef), ==, 0xa5);
++    g_assert_cmphex(inb(qts, 0x3ff), ==, 0xff);
++    cfg_writel(qts, 1, 0x58, 0xffbd0024);
++    g_assert_cmphex(inb(qts, 0x3ef), ==, 0xff);
++    qtest_quit(qts);
++}
++
++/* Linux: outb(1, ACPIBAR + 1Fh) must read back bit 0 ("USB regulator") */
++static void check_acpi_usbreg(const char *args)
++{
++    QTestState *qts = qtest_init(args);
++    uint16_t base = cfg_readl(qts, 1, 0x88) & ~0x1f;
++
++    g_assert_cmphex(base, ==, 0x800);
++    outb(qts, base + 0x1f, 0x01);
++    g_assert_cmphex(inb(qts, base + 0x1f), ==, 0x01);
++    qtest_quit(qts);
++}
++
++static void test_acpi_usbreg(void)
++{
++    check_acpi_usbreg("-machine C3700,superio=ns87560 -nodefaults");
++}
++
++/* Same with default devices: firmware-placed BARs must not collide */
++static void test_acpi_usbreg_defaults(void)
++{
++    check_acpi_usbreg("-machine C3700,superio=ns87560");
++}
++
++static void test_superio_off(void)
++{
++    QTestState *qts = qtest_init("-machine C3700 -nodefaults");
++
++    g_assert_cmphex(cfg_readl(qts, 0, 0x00) & 0xffff, ==, 0xffff);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    if (!qtest_has_machine("C3700")) {
++        g_test_skip("C3700 machine not available");
++        return g_test_run();
++    }
++    qtest_add_func("/ns87560/ids", test_ids);
++    qtest_add_func("/ns87560/superio-off", test_superio_off);
++    qtest_add_func("/ns87560/lio-reset", test_lio_reset);
++    qtest_add_func("/ns87560/lio-linux-writes", test_lio_linux_writes);
++    qtest_add_func("/ns87560/lio-masks", test_lio_masks);
++    qtest_add_func("/ns87560/irq-route", test_irq_route);
++    qtest_add_func("/ns87560/irq-ltim-ignored", test_irq_ltim_ignored);
++    qtest_add_func("/ns87560/irq-two-sources", test_irq_two_sources);
++    qtest_add_func("/ns87560/uart-relocate", test_uart_relocate);
++    qtest_add_func("/ns87560/ide-progif", test_ide_progif);
++    qtest_add_func("/ns87560/ide-regs", test_ide_regs);
++    qtest_add_func("/ns87560/ide-decode", test_ide_decode);
++    qtest_add_func("/ns87560/ide-irq-erratum", test_ide_irq_erratum);
++    qtest_add_func("/ns87560/usb-config", test_usb_config);
++    qtest_add_func("/ns87560/usb-regs", test_usb_regs);
++    qtest_add_func("/ns87560/fdc-commands", test_fdc_commands);
++    qtest_add_func("/ns87560/fdc-config-mode", test_fdc_config_mode);
++    qtest_add_func("/ns87560/dma-hipage", test_dma_hipage);
++    qtest_add_func("/ns87560/pit", test_pit);
++    qtest_add_func("/ns87560/fixed-ports", test_fixed_ports);
++    qtest_add_func("/ns87560/uart-banks", test_uart_banks);
++    qtest_add_func("/ns87560/uart-out2", test_uart_out2);
++    qtest_add_func("/ns87560/pp-ecp", test_pp_ecp);
++    qtest_add_func("/ns87560/pm-block", test_pm_block);
++    qtest_add_func("/ns87560/migration", test_migration);
++    qtest_add_func("/ns87560/bsd-ssio", test_bsd_ssio);
++    qtest_add_func("/ns87560/acpi-usbreg", test_acpi_usbreg);
++    qtest_add_func("/ns87560/acpi-usbreg-defaults", test_acpi_usbreg_defaults);
++    return g_test_run();
++}
+-- 
+2.56.1
+

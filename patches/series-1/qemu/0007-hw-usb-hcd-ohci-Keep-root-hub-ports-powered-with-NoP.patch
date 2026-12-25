@@ -1,0 +1,54 @@
+From d48d7fff52d00d23afd9a4d2b9c2d86e0f348405 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 22:40:10 +0530
+Subject: [PATCH 07/18] hw/usb/hcd-ohci: Keep root hub ports powered with
+ NoPowerSwitching
+
+QEMU's root hub reports NoPowerSwitching (HcRhDescriptorA.NPS), which
+means the ports are always powered and power switching commands have
+no effect (OHCI 1.0a, 7.4.1).  A ClearGlobalPower write nevertheless
+powered the ports off and cleared CurrentConnectStatus, and since the
+ports are always powered, a driver has no reason to switch them on
+again: the attached devices stayed invisible.
+
+HP-UX 11.11's hcd driver does this during initialization and only ever
+found the root hub.  Ignore power-off requests while NPS is set.  When
+power switching is in use, a port that gets power with a device on it
+now reports the connection, as on real hardware.
+---
+ hw/usb/hcd-ohci.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/hw/usb/hcd-ohci.c b/hw/usb/hcd-ohci.c
+index 4d38150a84..d06838842a 100644
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -1380,10 +1380,24 @@ static void ohci_set_frame_interval(OHCIState *ohci, uint16_t val)
+     ohci->fi = val;
+ }
+ 
++static void ohci_attach(USBPort *port1);
++
+ static void ohci_port_power(OHCIState *ohci, int i, int p)
+ {
++    OHCIPort *port = &ohci->rhport[i];
++
++    /* NoPowerSwitching: the ports are always powered (OHCI 1.0a 7.4.1) */
++    if (!p && (ohci->rhdesc_a & OHCI_RHA_NPS)) {
++        return;
++    }
+     if (p) {
+-        ohci->rhport[i].ctrl |= OHCI_PORT_PPS;
++        bool was_off = !(port->ctrl & OHCI_PORT_PPS);
++
++        port->ctrl |= OHCI_PORT_PPS;
++        /* A device on the port connects once the port has power */
++        if (was_off && port->port.dev && port->port.dev->attached) {
++            ohci_attach(&port->port);
++        }
+     } else {
+         ohci->rhport[i].ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS |
+                                   OHCI_PORT_PSS | OHCI_PORT_PRS);
+-- 
+2.56.1
+

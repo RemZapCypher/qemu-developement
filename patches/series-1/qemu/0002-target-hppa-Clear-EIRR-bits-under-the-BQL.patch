@@ -1,0 +1,38 @@
+From a217e877c56701cd37045fea2ed2086b24bc5035 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Thu, 24 Dec 2026 16:05:53 +0530
+Subject: [PATCH 02/18] target/hppa: Clear EIRR bits under the BQL
+
+HELPER(write_eirr) cleared bits in CR_EIRR before taking the BQL,
+while io_eir_write() sets bits under the BQL from the interval timer
+callback and from devices.  A bit raised between the vCPU's load and
+store of CR_EIRR was lost.
+
+HP-UX 11.11 re-arms the interval timer only from its clock interrupt
+handler, so losing one timer bit stops its clock for good: lbolt and
+time froze about 16 minutes into an installation, the comparator was
+never written again and every sleeping process stayed asleep.
+
+Do the read-modify-write under the BQL, like the setters.
+---
+ target/hppa/int_helper.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/target/hppa/int_helper.c b/target/hppa/int_helper.c
+index 598d1c6cef..2b9ad155a2 100644
+--- a/target/hppa/int_helper.c
++++ b/target/hppa/int_helper.c
+@@ -84,8 +84,9 @@ void hppa_cpu_alarm_timer(void *opaque)
+ 
+ void HELPER(write_eirr)(CPUHPPAState *env, target_ulong val)
+ {
+-    env->cr[CR_EIRR] &= ~val;
++    /* io_eir_write() sets bits under the BQL */
+     bql_lock();
++    env->cr[CR_EIRR] &= ~val;
+     eval_interrupt(env_archcpu(env));
+     bql_unlock();
+ }
+-- 
+2.56.1
+

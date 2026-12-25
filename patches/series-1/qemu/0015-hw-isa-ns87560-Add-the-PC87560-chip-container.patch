@@ -1,0 +1,191 @@
+From 0b5b8e434ace90d3ebcda22de79c7604e032b3b9 Mon Sep 17 00:00:00 2001
+From: Soumyajyotii Ssarkar <soumyajyotisarkar23@gmail.com>
+Date: Fri, 25 Dec 2026 03:23:23 +0530
+Subject: [PATCH 15/18] hw/isa/ns87560: Add the PC87560 chip container
+
+Add the device that creates the three functions of the PC87560 at the
+chip's PCI slot and wires them: the IDE channel interrupts and the OHCI
+interrupt go to function 1's interrupt router, which also routes the
+OHCI interrupt to INTD, and the output of the 8259s goes out through
+function 2's INTD.  The serial and parallel chardevs of function 1 are
+available as properties of the container.
+
+The container needs the board's PCI bus and firmware interrupt routing,
+so it is not user-creatable.
+---
+ hw/isa/ns87560.c         | 106 +++++++++++++++++++++++++++++++++++++++
+ include/hw/isa/ns87560.h |  19 +++++++
+ 2 files changed, 125 insertions(+)
+
+diff --git a/hw/isa/ns87560.c b/hw/isa/ns87560.c
+index a1988e9e21..d765029d4b 100644
+--- a/hw/isa/ns87560.c
++++ b/hw/isa/ns87560.c
+@@ -1557,8 +1557,114 @@ static void ns87560_lio_class_init(ObjectClass *klass, const void *data)
+     dc->user_creatable = false;
+ }
+ 
++static void ns87560_usb_irq(void *opaque, int n, int level)
++{
++    NS87560State *s = opaque;
++
++    /* The C3700 wires USB_INT to INTD# */
++    qemu_set_irq(s->usb_split[0], level);
++    qemu_set_irq(s->usb_split[1], level);
++}
++
++static void ns87560_instance_init(Object *obj)
++{
++    NS87560State *s = NS87560(obj);
++
++    s->lio = NS87560_LIO(object_new_with_props(TYPE_NS87560_LIO, obj, "lio",
++                                               &error_abort, NULL));
++    object_property_add_alias(obj, "chardev-sp1", OBJECT(s->lio->serial[0]),
++                              "chardev");
++    object_property_add_alias(obj, "chardev-sp2", OBJECT(s->lio->serial[1]),
++                              "chardev");
++    object_property_add_alias(obj, "chardev-pp", OBJECT(s->lio->parallel),
++                              "chardev");
++    qdev_init_gpio_in_named(DEVICE(obj), ns87560_usb_irq, "usb-irq", 1);
++}
++
++static void ns87560_realize(DeviceState *dev, Error **errp)
++{
++    NS87560State *s = NS87560(dev);
++    DeviceState *lio = DEVICE(s->lio);
++    PCIDevice *usb;
++    int n;
++
++    if (!s->bus) {
++        error_setg(errp, "ns87560: 'bus' link property is not set");
++        return;
++    }
++    if (s->slot < 0 || s->slot >= PCI_SLOT_MAX) {
++        error_setg(errp, "ns87560: invalid slot %d", s->slot);
++        return;
++    }
++
++    /* Function 1 first: it owns the interrupt router the others feed. */
++    qdev_prop_set_int32(lio, "addr", PCI_DEVFN(s->slot, NS87560_FN_LIO));
++    qdev_prop_set_bit(lio, "multifunction", true);
++    if (!qdev_realize(lio, BUS(s->bus), errp)) {
++        return;
++    }
++    if (!s->lio->parallel) {
++        /* The alias must not outlive the removed port. */
++        object_property_del(OBJECT(dev), "chardev-pp");
++    }
++
++    s->ide = pci_new_multifunction(PCI_DEVFN(s->slot, NS87560_FN_IDE),
++                                   TYPE_NS87415_IDE);
++    object_property_add_child(OBJECT(dev), "ide", OBJECT(s->ide));
++    object_property_set_link(OBJECT(s->ide), "lio", OBJECT(s->lio),
++                             &error_abort);
++    if (!pci_realize_and_unref(s->ide, s->bus, errp)) {
++        return;
++    }
++    for (n = 0; n < 2; n++) {
++        qdev_connect_gpio_out_named(DEVICE(s->ide), NS87415_GPIO_IRQ, n,
++            qdev_get_gpio_in_named(lio, NS87560_LIO_GPIO_ROUTER,
++                                   NS87560_SRC_IDE1 + n));
++    }
++
++    usb = pci_new_multifunction(PCI_DEVFN(s->slot, NS87560_FN_USB),
++                                   TYPE_NS87560_OHCI);
++    object_property_add_child(OBJECT(dev), "usb", OBJECT(usb));
++    if (!pci_realize_and_unref(usb, s->bus, errp)) {
++        return;
++    }
++    s->usb_split[0] = qdev_get_gpio_in_named(lio, NS87560_LIO_GPIO_ROUTER,
++                                             NS87560_SRC_USB);
++    s->usb_split[1] = qdev_get_gpio_in_named(lio, NS87560_LIO_GPIO_ROUTER,
++                                             NS87560_SRC_INTD);
++    qdev_connect_gpio_out_named(DEVICE(usb), NS87560_OHCI_GPIO_IRQ, 0,
++                                qdev_get_gpio_in_named(dev, "usb-irq", 0));
++
++    /* The 8259 master output reaches the host through function 2's INTD. */
++    qdev_connect_gpio_out_named(lio, NS87560_LIO_GPIO_INTR, 0,
++        qdev_get_gpio_in_named(DEVICE(usb), NS87560_OHCI_GPIO_CASCADE, 0));
++}
++
++static const Property ns87560_properties[] = {
++    DEFINE_PROP_LINK("bus", NS87560State, bus, TYPE_PCI_BUS, PCIBus *),
++    DEFINE_PROP_INT32("slot", NS87560State, slot, 0x0e),
++};
++
++static void ns87560_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = ns87560_realize;
++    device_class_set_props(dc, ns87560_properties);
++    dc->desc = "National Semiconductor PC87560 PCI System I/O";
++    /* Needs machine wiring: PCI slot and firmware interrupt routing */
++    dc->user_creatable = false;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++}
++
+ static const TypeInfo ns87560_types[] = {
+     {
++        .name = TYPE_NS87560,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(NS87560State),
++        .instance_init = ns87560_instance_init,
++        .class_init = ns87560_class_init,
++    }, {
+         .name = TYPE_NS87560_LIO,
+         .parent = TYPE_PCI_DEVICE,
+         .instance_size = sizeof(NS87560LIOState),
+diff --git a/include/hw/isa/ns87560.h b/include/hw/isa/ns87560.h
+index f20a7d57d0..67dcf5fc02 100644
+--- a/include/hw/isa/ns87560.h
++++ b/include/hw/isa/ns87560.h
+@@ -17,19 +17,26 @@
+ #include "hw/timer/i8254.h"
+ #include "qom/object.h"
+ 
++#define TYPE_NS87560        "ns87560"
+ #define TYPE_NS87560_LIO    "ns87560-lio"
+ #define TYPE_NS87415_IDE    "ns87415-ide"
+ #define TYPE_NS87560_OHCI   "ns87560-ohci"
+ 
++OBJECT_DECLARE_SIMPLE_TYPE(NS87560State, NS87560)
+ OBJECT_DECLARE_SIMPLE_TYPE(NS87560LIOState, NS87560_LIO)
+ 
+ /* Called when the IDE channel enables in 5Ah may change */
+ typedef void (*NS87560DecodeNotify)(PCIDevice *ide);
+ 
++#define NS87560_FN_IDE   0
++#define NS87560_FN_LIO   1
++#define NS87560_FN_USB   2
++
+ #define NS87560_LIO_GPIO_ROUTER    "router-in"
+ #define NS87560_LIO_GPIO_INTR      "intr"
+ #define NS87560_OHCI_GPIO_IRQ      "usb-irq"
+ #define NS87560_OHCI_GPIO_CASCADE  "cascade"
++#define NS87415_GPIO_IRQ           "isa-irq"
+ 
+ typedef enum NS87560IrqSource {
+     NS87560_SRC_SP1 = 0,
+@@ -115,6 +122,18 @@ struct NS87560LIOState {
+     PCIDevice *ide;
+ };
+ 
++struct NS87560State {
++    DeviceState parent_obj;
++
++    PCIBus *bus;
++    int32_t slot;
++
++    PCIDevice *ide;
++    NS87560LIOState *lio;
++
++    qemu_irq usb_split[2];
++};
++
+ /* Function 0: channel 0 = IDE channel 1 (5Ah bit 2), 1 = bit 4 */
+ bool ns87560_lio_ide_channel_enabled(NS87560LIOState *s, int channel);
+ void ns87560_lio_set_decode_notifier(NS87560LIOState *s,
+-- 
+2.56.1
+
